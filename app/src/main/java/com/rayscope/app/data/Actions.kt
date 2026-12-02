@@ -9,14 +9,22 @@ import com.rayscope.app.parser.SubFetcher
 import com.rayscope.app.util.AppLog
 import com.rayscope.app.util.toast
 import com.rayscope.sub.SubFormats
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Business operations used by the UI. */
@@ -24,8 +32,35 @@ object Actions {
     val testing = MutableStateFlow(false)
     val progress = MutableStateFlow(0 to 0)
 
+    /** How many servers have answered in the check running now. */
+    val answered = MutableStateFlow(0)
+
+    /** Servers being checked one by one, so their rows can show it. */
+    val testingIds = MutableStateFlow<Set<String>>(emptySet())
+
+    /** A check of the list runs here, not in the screen that started it: leaving the screen doesn't end it, [stopTests] does. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     /** Exit checks start a core each: a few at a time is plenty on a phone. */
     private val exitSem = Semaphore(4)
+
+    /** One run of a check over a list of servers. [live] goes false once it is stopped: late answers are dropped. */
+    private class Check(val ids: Set<String>, val silent: Boolean) {
+        val total = ids.size
+
+        @Volatile
+        var live = true
+
+        @Volatile
+        var job: Job? = null
+        val done = AtomicInteger(0)
+        val ok = AtomicInteger(0)
+        val closed = AtomicBoolean(false)
+        val end = CompletableDeferred<Unit>()
+    }
+
+    @Volatile
+    private var current: Check? = null
 
     suspend fun importText(raw: String) {
         var text = raw.trim().removePrefix("\uFEFF").trim()
@@ -115,34 +150,82 @@ object Actions {
         for (s in list) updateSub(s, silent)
     }
 
-    /** Latency test for every (or given) server, according to the ping settings. Drives the working/dead filter. */
+    /**
+     * Latency test for every (or given) server, according to the ping settings. Drives the working/dead filter.
+     * Returns when the check has ended or has been stopped with [stopTests].
+     */
     suspend fun testAll(onlyIds: Collection<String>? = null, silent: Boolean = false) {
         if (!testing.compareAndSet(false, true)) return
-        try {
-            val idSet = onlyIds?.toSet()
-            val targets = Repo.servers.value.filter { idSet == null || it.id in idSet }
-            if (targets.isEmpty()) return
-            progress.value = 0 to targets.size
-            val sem = Semaphore(Repo.settings.concurrency.coerceIn(1, 32))
-            val done = AtomicInteger(0)
-            AppLog.add("Проверка ${targets.size} серверов (${modeLabel()})…")
-            coroutineScope {
-                targets.map { s ->
-                    async(Dispatchers.IO) {
-                        sem.withPermit { testOne(s.id) }
-                        progress.value = done.incrementAndGet() to targets.size
-                    }
-                }.awaitAll()
-            }
-            Repo.save()
-            val ids = targets.map { it.id }.toSet()
-            val ok = Repo.servers.value.count { it.id in ids && it.isWorking }
-            val fake = Repo.servers.value.count { it.id in ids && it.isWorking && it.isFake() }
-            AppLog.add("Проверка завершена: рабочих $ok из ${targets.size}, не та страна: $fake")
-            if (!silent) toast("Рабочих: $ok из ${targets.size}" + if (fake > 0) " · страна не та, что в названии: $fake" else "")
-        } finally {
+        val idSet = onlyIds?.toSet()
+        val targets = Repo.servers.value.filter { idSet == null || it.id in idSet }
+        if (targets.isEmpty()) {
             testing.value = false
+            return
         }
+        val c = Check(targets.map { it.id }.toSet(), silent)
+        current = c
+        progress.value = 0 to c.total
+        answered.value = 0
+        AppLog.add("Проверка ${c.total} серверов (${modeLabel()})…")
+        val job = scope.launch {
+            val sem = Semaphore(Repo.settings.concurrency.coerceIn(1, 32))
+            try {
+                coroutineScope {
+                    targets.map { s ->
+                        async {
+                            val d = sem.withPermit { measure(s.id, core = false, check = c) }
+                            if (c.live) {
+                                if (d != null && d >= 0) {
+                                    val ok = c.ok.incrementAndGet()
+                                    answered.update { maxOf(it, ok) }
+                                }
+                                val n = c.done.incrementAndGet()
+                                progress.update { if (it.first >= n) it else (n to c.total) }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.add("Проверка прервана: ${e.message}")
+            }
+        }
+        c.job = job
+        // Stop could have come before the job was known
+        if (c.closed.get()) job.cancel()
+        job.invokeOnCompletion { finish(c, whole = it == null) }
+        c.end.await()
+    }
+
+    /** Ends a check once, on its own end and on Stop alike: saves, tells the result, frees the check button. */
+    private fun finish(c: Check, whole: Boolean) {
+        if (!c.closed.compareAndSet(false, true)) return
+        c.live = false
+        c.job?.cancel()
+        current = null
+        Repo.save()
+        val now = Repo.servers.value.filter { it.id in c.ids }
+        val ok = now.count { it.isWorking }
+        val fake = now.count { it.isWorking && it.isFake() }
+        if (whole) {
+            AppLog.add("Проверка завершена: рабочих $ok из ${c.total}, не та страна: $fake")
+            if (!c.silent) toast("Рабочих: $ok из ${c.total}" + if (fake > 0) " · страна не та, что в названии: $fake" else "")
+        } else {
+            AppLog.add("Проверка остановлена на ${c.done.get()} из ${c.total}")
+            // stopping is always the user's own tap: say what is kept even for a silent check
+            toast("Остановлено на ${c.done.get()} из ${c.total} · рабочих: ${c.ok.get()}")
+        }
+        testing.value = false
+        c.end.complete(Unit)
+    }
+
+    /** Stops the check running now and keeps what it has found. false when there was nothing to stop. */
+    fun stopTests(): Boolean {
+        val c = current ?: return false
+        if (c.closed.get()) return false
+        finish(c, whole = false)
+        return true
     }
 
     fun modeLabel(): String = when (Repo.settings.pingMode) {
@@ -152,9 +235,31 @@ object Actions {
         else -> "реальная задержка + TCP"
     }
 
-    /** [core]: check through the core whatever the settings say (the server page wants the honest result and the exit). */
+    /**
+     * One server. [core]: check through the core whatever the settings say (the server page wants the honest
+     * result and the exit). A second call for a server that is being checked does nothing.
+     */
     suspend fun testOne(id: String, save: Boolean = false, core: Boolean = false) {
-        val s = Repo.server(id) ?: return
+        var mine = false
+        testingIds.update { now ->
+            mine = id !in now
+            if (mine) now + id else now
+        }
+        if (!mine) return
+        try {
+            measure(id, core, null)
+            if (save) Repo.save()
+        } finally {
+            testingIds.update { it - id }
+        }
+    }
+
+    /**
+     * Measures one server and writes the result down. As a part of [check] nothing is written once that check has
+     * been stopped. Returns the delay, or null when nothing was written.
+     */
+    private suspend fun measure(id: String, core: Boolean, check: Check?): Long? {
+        val s = Repo.server(id) ?: return null
         val st = Repo.settings
         val mode = st.pingMode
         val udp = s.protocol == "hysteria2"
@@ -180,6 +285,7 @@ object Actions {
         }
         // through the core it also finds out where the server really lets you out
         val exit = if (kind == 0 && d >= 0) exitSem.withPermit { Tester.exit(s) } else null
+        if (check != null && !check.live) return null
         Repo.update(id) {
             it.copy(
                 delay = d,
@@ -194,7 +300,7 @@ object Actions {
                 exitAt = if (exit != null) System.currentTimeMillis() else it.exitAt,
             )
         }
-        if (save) Repo.save()
+        return d
     }
 
     suspend fun tcpAll() {
@@ -231,6 +337,10 @@ object Actions {
     }
 
     fun exportAll(): String = Repo.servers.value.filter { it.rawLink.isNotEmpty() }.joinToString("\n") { it.rawLink }
+
+    /** Share links of the servers in [ids], one per line. */
+    fun export(ids: Set<String>): String =
+        Repo.servers.value.filter { it.id in ids && it.rawLink.isNotEmpty() }.joinToString("\n") { it.rawLink }
 
     /** Lowest real delay among working servers; retests if results are stale or missing. */
     suspend fun pickBest(): Server? {
