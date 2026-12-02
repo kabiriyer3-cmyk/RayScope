@@ -2,8 +2,11 @@ package com.rayscope.desktop
 
 import com.rayscope.sub.ExitIp
 import com.rayscope.sub.SubFormats
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -19,13 +22,24 @@ import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+/** What the last delete took away, each item with the place it stood at, so it can be put back. */
+class Deleted(
+    val servers: List<Pair<Int, Server>>,
+    val subs: List<Pair<Int, Subscription>>,
+    val selectedId: String?,
+)
 
 object Store {
     val servers = MutableStateFlow<List<Server>>(emptyList())
     val subs = MutableStateFlow<List<Subscription>>(emptyList())
     val prefs = MutableStateFlow(Prefs())
     val selectedId = MutableStateFlow<String?>(null)
+
+    /** The last delete, until it is undone, forgotten or replaced by the next one. Lives in memory only. */
+    val deleted = MutableStateFlow<Deleted?>(null)
 
     private fun file(name: String) = File(Paths.data, name)
 
@@ -109,9 +123,11 @@ object Store {
     }
 
     fun remove(ids: Set<String>) {
-        servers.update { l -> l.filterNot { it.id in ids } }
+        val gone = servers.value.withIndex().filter { it.value.id in ids }.map { it.index to it.value }
         val sel = selectedId.value
+        servers.update { l -> l.filterNot { it.id in ids } }
         if (sel != null && sel in ids) select(servers.value.firstOrNull()?.id)
+        if (gone.isNotEmpty()) deleted.value = Deleted(gone, emptyList(), sel)
         saveServers()
     }
 
@@ -120,13 +136,23 @@ object Store {
         saveServers()
     }
 
-    fun resetTests() {
+    fun setFavorite(ids: Set<String>, on: Boolean) {
+        servers.update { l -> l.map { if (it.id in ids) it.copy(favorite = on) else it } }
+        saveServers()
+    }
+
+    /** Forgets ping, stability and the real exit of [ids], or of every server when [ids] is null. */
+    fun resetTests(ids: Set<String>? = null) {
         servers.update { l ->
             l.map {
-                it.copy(
-                    delay = Server.DELAY_UNTESTED, pingKind = 0, tcpPing = Server.DELAY_UNTESTED, lastError = "",
-                    successCount = 0, failCount = 0, exitIp = "", exitCc = "", exitAt = 0,
-                )
+                if (ids != null && it.id !in ids) {
+                    it
+                } else {
+                    it.copy(
+                        delay = Server.DELAY_UNTESTED, pingKind = 0, tcpPing = Server.DELAY_UNTESTED, lastTested = 0, lastError = "",
+                        successCount = 0, failCount = 0, exitIp = "", exitCc = "", exitAt = 0,
+                    )
+                }
             }
         }
         saveServers()
@@ -138,11 +164,44 @@ object Store {
     }
 
     fun removeSub(id: String) {
+        val goneSubs = subs.value.withIndex().filter { it.value.id == id }.map { it.index to it.value }
+        val goneServers = servers.value.withIndex().filter { it.value.subId == id }.map { it.index to it.value }
+        val sel = selectedId.value
         subs.update { l -> l.filterNot { it.id == id } }
         servers.update { l -> l.filterNot { it.subId == id } }
-        val sel = selectedId.value
         if (sel != null && servers.value.none { it.id == sel }) select(servers.value.firstOrNull()?.id)
+        if (goneSubs.isNotEmpty() || goneServers.isNotEmpty()) deleted.value = Deleted(goneServers, goneSubs, sel)
         saveServers()
+    }
+
+    /** Puts back what the last delete took away, every item at the place it stood at. false when there is nothing to undo. */
+    fun undoDelete(): Boolean {
+        val d = deleted.value ?: return false
+        deleted.value = null
+        subs.update { l ->
+            val out = l.toMutableList()
+            for ((at, s) in d.subs) {
+                if (out.none { it.id == s.id }) out.add(at.coerceIn(0, out.size), s)
+            }
+            out
+        }
+        servers.update { l ->
+            val have = l.mapTo(HashSet()) { it.id }
+            val out = l.toMutableList()
+            for ((at, s) in d.servers) {
+                if (have.add(s.id)) out.add(at.coerceIn(0, out.size), s)
+            }
+            out
+        }
+        val sel = d.selectedId
+        if (sel != null && servers.value.any { it.id == sel }) select(sel)
+        saveServers()
+        return true
+    }
+
+    /** Drops the undo for [d], or whatever undo there is when [d] is null. */
+    fun forgetDeleted(d: Deleted? = null) {
+        if (d == null || deleted.value === d) deleted.value = null
     }
 
     /** Replace servers of a subscription while keeping ids, favorites and test history. */
@@ -186,6 +245,36 @@ object Store {
     }
 }
 
+/** What the server list shows. Kept outside the screen, so search and filters survive a trip to another tab. */
+object ServerView {
+    val query = MutableStateFlow("")
+
+    /** index of the filter chip: all, working, dead, untested, favourites */
+    val filter = MutableStateFlow(0)
+
+    /** ISO code of the country filter, empty for every country */
+    val country = MutableStateFlow("")
+
+    /** server opened in the detail panel */
+    val openId = MutableStateFlow<String?>(null)
+
+    /** null: the usual list; a set, even an empty one: rows are being picked for a bulk action */
+    val picked = MutableStateFlow<Set<String>?>(null)
+
+    /** Esc: closes what lies on top of the list. false when there was nothing to close. */
+    fun back(): Boolean = when {
+        openId.value != null -> {
+            openId.value = null
+            true
+        }
+        picked.value != null -> {
+            picked.value = null
+            true
+        }
+        else -> false
+    }
+}
+
 /** User actions shared by the screens. Long jobs run in [scope] so leaving a screen doesn't cancel them. */
 object Actions {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -195,6 +284,33 @@ object Actions {
 
     /** Kind of the check running now (see [Tester.KINDS]), for the progress line. */
     val running = MutableStateFlow(0)
+
+    /** How many servers have answered in the check running now. */
+    val answered = MutableStateFlow(0)
+
+    /** Servers being checked one by one: the row and the server page both show it, whoever started the check. */
+    val testingIds = MutableStateFlow<Set<String>>(emptySet())
+
+    /** Results older than this are measured again before the best server is picked. */
+    private const val FRESH_MS = 10 * 60_000L
+
+    /** One run of a check over a list of servers. [live] goes false once it is stopped: late answers are dropped. */
+    private class Check(val kind: Int, val ids: Set<String>) {
+        val total = ids.size
+
+        @Volatile
+        var live = true
+
+        @Volatile
+        var job: Job? = null
+        val done = AtomicInteger(0)
+        val ok = AtomicInteger(0)
+        val closed = AtomicBoolean(false)
+        val end = CompletableDeferred<Unit>()
+    }
+
+    @Volatile
+    private var current: Check? = null
 
     fun go(block: suspend () -> Unit) {
         scope.launch { block() }
@@ -295,52 +411,111 @@ object Actions {
         Store.update(id) { it.copy(exitIp = e.ip, exitCc = e.cc, exitAt = System.currentTimeMillis()) }
     }
 
-    /** "Рабочих 40 из 141", plus how many of them leave from another country than their name says. */
-    private fun summary(ok: Int, total: Int): String {
-        val fake = Store.servers.value.count { it.isWorking && it.isFake() }
-        return "Рабочих серверов: $ok из $total" + if (fake > 0) " · страна не та, что в названии: $fake" else ""
+    /** Every server, or only those in [ids]. */
+    private fun targets(ids: Set<String>?): List<Server> {
+        val all = Store.servers.value
+        return if (ids == null) all else all.filter { it.id in ids }
     }
 
-    /** Ping every server the way the settings say: a request through the core, a TCP handshake or ICMP. */
-    suspend fun pingAll(kind: Int = Store.prefs.value.pingMode) {
-        if (kind == 1 || kind == 2) quickAll(kind) else testAll()
+    /** One answer of a running check: written down and counted, unless the check has been stopped meanwhile. */
+    private fun record(c: Check, id: String, d: Long, err: String, kind: Int = 0) {
+        if (!c.live) return
+        applyResult(id, d, err, kind)
+        if (d >= 0) {
+            val n = c.ok.incrementAndGet()
+            answered.update { maxOf(it, n) }
+        }
+        val n = c.done.incrementAndGet()
+        progress.update { if (it.first >= n) it else (n to c.total) }
     }
 
-    /** Real latency of every server through the core (also what "best server" relies on). */
-    suspend fun testAll() = withContext(Dispatchers.IO) {
-        if (testing.value) return@withContext
-        val list = Store.servers.value
-        if (list.isEmpty()) return@withContext
-        testing.value = true
-        running.value = 0
-        progress.value = 0 to list.size
-        val done = AtomicInteger(0)
-        try {
-            Tester.realDelays(list, Store.prefs.value, onExit = { id, e -> applyExit(id, e) }) { id, d, err ->
-                applyResult(id, d, err)
-                progress.value = done.incrementAndGet() to list.size
+    /**
+     * Runs one check of [list] in the app scope and waits until it ends or is stopped. A stopped check lets go
+     * at once: requests already on the wire finish on their own and what they bring is dropped.
+     */
+    private suspend fun runCheck(kind: Int, list: List<Server>, body: suspend (Check) -> Unit) {
+        if (list.isEmpty() || !testing.compareAndSet(false, true)) return
+        val c = Check(kind, list.map { it.id }.toSet())
+        current = c
+        running.value = kind
+        progress.value = 0 to c.total
+        answered.value = 0
+        val job = scope.launch {
+            try {
+                body(c)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.add("Проверка прервана: ${e.message}")
             }
-            Store.saveServers()
-            val ok = Store.servers.value.count { it.isWorking }
-            Log.add("Проверка: рабочих $ok из ${list.size}")
-            Notice.show(summary(ok, list.size))
-        } finally {
-            testing.value = false
+        }
+        c.job = job
+        // Stop could have come before the job was known
+        if (c.closed.get()) job.cancel()
+        job.invokeOnCompletion { finish(c, whole = it == null) }
+        c.end.await()
+    }
+
+    /** Ends a check once, on its own end and on Stop alike: saves, tells the result, frees the Ping button. */
+    private fun finish(c: Check, whole: Boolean) {
+        if (!c.closed.compareAndSet(false, true)) return
+        c.live = false
+        c.job?.cancel()
+        current = null
+        Store.saveServers()
+        val now = Store.servers.value.filter { it.id in c.ids }
+        val ok = now.count { it.isWorking }
+        if (!whole) {
+            val word = if (c.kind == 0) "рабочих" else "отвечают"
+            val text = "Проверка остановлена на ${c.done.get()} из ${c.total} · $word: ${c.ok.get()}"
+            Log.add(text)
+            Notice.show(text)
+        } else if (c.kind == 0) {
+            // plus how many of the working ones leave from another country than their name says
+            val fake = now.count { it.isWorking && it.isFake() }
+            Log.add("Проверка: рабочих $ok из ${c.total}")
+            Notice.show("Рабочих серверов: $ok из ${c.total}" + if (fake > 0) " · страна не та, что в названии: $fake" else "")
+        } else {
+            Log.add("Пинг ${Tester.KINDS[c.kind]}: отвечают $ok из ${c.total}")
+            Notice.show("${Tester.KINDS[c.kind]}: отвечают $ok из ${c.total}")
+        }
+        running.value = 0
+        testing.value = false
+        c.end.complete(Unit)
+    }
+
+    /** Stops the check running now and keeps what it has found. false when nothing was running. */
+    fun stopTests(): Boolean {
+        val c = current ?: return false
+        if (c.closed.get()) return false
+        finish(c, whole = false)
+        return true
+    }
+
+    /**
+     * Ping the way the settings say: a request through the core, a TCP handshake or ICMP.
+     * [ids] narrows it to a part of the list (what is shown, favourites, one subscription); null is every server.
+     */
+    suspend fun pingAll(kind: Int = Store.prefs.value.pingMode, ids: Set<String>? = null) {
+        if (kind == 1 || kind == 2) quickAll(kind, ids) else testAll(ids)
+    }
+
+    /** Real latency through the core (also what "best server" relies on), for every server or only for [ids]. */
+    suspend fun testAll(ids: Set<String>? = null) {
+        val list = targets(ids)
+        runCheck(0, list) { c ->
+            Tester.realDelays(list, Store.prefs.value, onExit = { id, e -> if (c.live) applyExit(id, e) }) { id, d, err ->
+                record(c, id, d, err)
+            }
         }
     }
 
-    /** TCP handshake or ICMP for every server: seconds instead of minutes, but "answers" is not "works". */
-    private suspend fun quickAll(kind: Int) = withContext(Dispatchers.IO) {
-        if (testing.value) return@withContext
-        val list = Store.servers.value
-        if (list.isEmpty()) return@withContext
-        testing.value = true
-        running.value = kind
-        progress.value = 0 to list.size
-        val p = Store.prefs.value
-        val done = AtomicInteger(0)
-        val sem = Semaphore(32)
-        try {
+    /** TCP handshake or ICMP: seconds instead of minutes, but "answers" is not "works". */
+    private suspend fun quickAll(kind: Int, ids: Set<String>?) {
+        val list = targets(ids)
+        runCheck(kind, list) { c ->
+            val p = Store.prefs.value
+            val sem = Semaphore(32)
             // Hysteria2 runs over UDP: there is no TCP port to knock on, so it goes through the core
             val udp = if (kind == 1) list.filter { it.protocol == "hysteria2" } else emptyList()
             val udpIds = udp.map { it.id }.toSet()
@@ -349,25 +524,16 @@ object Actions {
                     async {
                         sem.withPermit {
                             val (d, err) = quick(s, kind, p.pingTimeout)
-                            applyResult(s.id, d, err, kind)
-                            progress.value = done.incrementAndGet() to list.size
+                            record(c, s.id, d, err, kind)
                         }
                     }
                 }.awaitAll()
             }
             if (udp.isNotEmpty()) {
-                Tester.realDelays(udp, p, onExit = { id, e -> applyExit(id, e) }) { id, d, err ->
-                    applyResult(id, d, err)
-                    progress.value = done.incrementAndGet() to list.size
+                Tester.realDelays(udp, p, onExit = { id, e -> if (c.live) applyExit(id, e) }) { id, d, err ->
+                    record(c, id, d, err)
                 }
             }
-            Store.saveServers()
-            val ok = Store.servers.value.count { it.isWorking }
-            Log.add("Пинг ${Tester.KINDS[kind]}: отвечают $ok из ${list.size}")
-            Notice.show("${Tester.KINDS[kind]}: отвечают $ok из ${list.size}")
-        } finally {
-            testing.value = false
-            running.value = 0
         }
     }
 
@@ -379,19 +545,29 @@ object Actions {
         d to if (d >= 0) "" else "Порт не отвечает"
     }
 
-    /** One server, the same way as the Ping button. */
+    /** One server, the same way as the Ping button. A second call for a server that is being checked does nothing. */
     suspend fun testOne(id: String, kind: Int = Store.prefs.value.pingMode) = withContext(Dispatchers.IO) {
         val s = Store.server(id) ?: return@withContext
-        val p = Store.prefs.value
-        if (kind == 2 || (kind == 1 && s.protocol != "hysteria2")) {
-            val (d, err) = quick(s, kind, p.pingTimeout)
-            applyResult(id, d, err, kind)
-        } else {
-            Tester.realDelays(listOf(s), p, onExit = { sid, e -> applyExit(sid, e) }) { sid, d, err -> applyResult(sid, d, err) }
-            val t = Tester.tcp(s, p.pingTimeout)
-            Store.update(id) { it.copy(tcpPing = t) }
+        var mine = false
+        testingIds.update { now ->
+            mine = id !in now
+            if (mine) now + id else now
         }
-        Store.saveServers()
+        if (!mine) return@withContext
+        try {
+            val p = Store.prefs.value
+            if (kind == 2 || (kind == 1 && s.protocol != "hysteria2")) {
+                val (d, err) = quick(s, kind, p.pingTimeout)
+                applyResult(id, d, err, kind)
+            } else {
+                Tester.realDelays(listOf(s), p, onExit = { sid, e -> applyExit(sid, e) }) { sid, d, err -> applyResult(sid, d, err) }
+                val t = Tester.tcp(s, p.pingTimeout)
+                Store.update(id) { it.copy(tcpPing = t) }
+            }
+            Store.saveServers()
+        } finally {
+            testingIds.update { it - id }
+        }
     }
 
     suspend fun tcpAll() = withContext(Dispatchers.IO) {
@@ -411,9 +587,20 @@ object Actions {
         Notice.show("TCP-пинг готов")
     }
 
+    /**
+     * Lowest real latency among working servers. Nothing is measured again while the results are fresh; only what
+     * is stale or was last pinged by TCP / ICMP is: an answer to those doesn't prove that a server works.
+     */
     suspend fun pickBest(): Server? {
-        testAll()
-        return Store.servers.value.filter { it.isWorking }.minByOrNull { it.delay }
+        val now = System.currentTimeMillis()
+        val all = Store.servers.value
+        if (all.none { it.isWorking && it.pingKind == 0 }) {
+            testAll()
+        } else {
+            val again = all.filter { it.isWorking && (it.pingKind != 0 || now - it.lastTested > FRESH_MS) }
+            if (again.isNotEmpty()) testAll(again.map { it.id }.toSet())
+        }
+        return Store.servers.value.filter { it.isWorking && it.pingKind == 0 }.minByOrNull { it.delay }
     }
 
     fun removeDead(): Int {
@@ -423,4 +610,8 @@ object Actions {
     }
 
     fun exportAll(): String = Store.servers.value.mapNotNull { it.rawLink.ifEmpty { null } }.joinToString(System.lineSeparator())
+
+    /** Share links of the servers in [ids], one per line. */
+    fun export(ids: Set<String>): String =
+        Store.servers.value.filter { it.id in ids }.mapNotNull { it.rawLink.ifEmpty { null } }.joinToString(System.lineSeparator())
 }
