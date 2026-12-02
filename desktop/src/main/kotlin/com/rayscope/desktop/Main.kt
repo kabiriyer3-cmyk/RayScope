@@ -274,8 +274,21 @@ fun main(args: Array<String>) {
                         Key.Two -> { page = Page.SERVERS; menuOpen = false; true }
                         Key.Three -> { page = Page.CHECK; menuOpen = false; true }
                         Key.Four -> { page = Page.SETTINGS; menuOpen = false; true }
+                        // the same as the Ping button on the server list; Esc stops it
+                        Key.P -> {
+                            if (!menuOpen) Actions.go { Actions.pingAll() }
+                            !menuOpen
+                        }
                         else -> false
                     }
+                }
+            },
+            // Esc that nothing on the screen took: menus, dialogs and the command menu close themselves first
+            onKeyEvent = { e ->
+                if (e.type == KeyEventType.KeyDown && e.key == Key.Escape) {
+                    (page == Page.SERVERS && ServerView.back()) || Actions.stopTests()
+                } else {
+                    false
                 }
             },
         ) {
@@ -530,6 +543,7 @@ private fun CommandMenu(onPage: (Page) -> Unit, onClose: () -> Unit) {
     val p = pal
     val st by Engine.status.collectAsState()
     val servers by Store.servers.collectAsState()
+    val testing by Actions.testing.collectAsState()
     var query by remember { mutableStateOf("") }
     var index by remember { mutableIntStateOf(0) }
     val focus = remember { FocusRequester() }
@@ -543,7 +557,9 @@ private fun CommandMenu(onPage: (Page) -> Unit, onClose: () -> Unit) {
         appear.animateTo(1f, Fluid.jelly())
     }
 
-    val base = listOf(
+    val base = listOfNotNull(
+        // only while a check runs; outside of this menu Esc does the same
+        if (testing) Command("Остановить проверку", "Esc", Ico.Close) { Actions.stopTests() } else null,
         Command(if (st.state == ConnState.STOPPED) "Подключить" else "Отключить", "VPN", Ico.Power) { Engine.toggle() },
         Command("Лучший сервер", "проверить и подключиться", Ico.Bolt) {
             Actions.go {
@@ -574,7 +590,7 @@ private fun CommandMenu(onPage: (Page) -> Unit, onClose: () -> Unit) {
         Command("Тема как в системе", "оформление", Ico.Layers) { Store.setPrefs { it.copy(theme = 0) } },
     )
     val q = query.trim()
-    val shown = remember(q, st.state, servers) {
+    val shown = remember(q, st.state, servers, testing) {
         val cmds = if (q.isEmpty()) base else base.filter { it.title.contains(q, true) || it.hint.contains(q, true) }
         val srv = if (q.isEmpty()) emptyList() else servers.filter { it.cleanName().contains(q, true) }.take(8).map { s ->
             Command(s.cleanName(), if (s.delay >= 0) "${s.delay} ms" else "сервер", Ico.Arrow) { connectTo(s.id) }
