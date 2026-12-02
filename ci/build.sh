@@ -124,6 +124,17 @@ if ! curl -fsSL --retry 3 -o app/libs/libv2ray.aar "https://github.com/2dust/And
 fi
 ls -la app/libs
 
+# ---------------------------------------------------------------- check only
+# CHECK_ONLY=1 (pull requests): compile both apps with the same toolchain and stop here.
+# No signing, no APKs, no installers: nothing is published from a pull request.
+if [ "${CHECK_ONLY:-}" = "1" ]; then
+  step "Check: compile Android and desktop"
+  # --continue: a failure in one app doesn't hide the errors of the other
+  "$GRADLE" -p "$ROOT" :app:compileReleaseKotlin :desktop:compileKotlin --no-daemon --continue --console=plain
+  echo "Check passed: both apps compile"
+  exit 0
+fi
+
 # ---------------------------------------------------------------- signing
 step "Signing"
 KS="$WORK/release.p12"

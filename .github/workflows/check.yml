@@ -1,0 +1,39 @@
+# Скопируйте содержимое этого файла в .github/workflows/check.yml.
+# Проверка сборки для pull request: компилирует Android и ПК, ничего не публикует.
+# Вся логика в ci/build.sh (CHECK_ONLY=1) и ci/check-report.sh.
+name: PR check
+
+on:
+  pull_request:
+    paths-ignore: [ '**.md' ]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compile Android and desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_ONLY: 1
+        run: |
+          set -o pipefail
+          bash ci/build.sh 2>&1 | tee build.log
+
+      - name: Report errors to the pull request
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash ci/check-report.sh || true

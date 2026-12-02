@@ -1,6 +1,7 @@
 package com.rayscope.desktop
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
@@ -23,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -30,9 +32,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rayscope.fluid.LiveIcon
 import com.rayscope.sub.ExitIp
+import kotlinx.coroutines.delay
 
 val SORT_NAMES = listOf("Как в подписке", "По пингу", "По имени", "По стабильности")
 private val FILTERS = listOf("Все", "Рабочие", "Нерабочие", "Не проверены", "Избранные")
+
+/** How long the bar that puts deleted servers back stays on the screen. */
+private const val UNDO_MS = 10_000L
 
 fun mask(v: String): String = if (v.length <= 12) v else v.take(6) + "…" + v.takeLast(4)
 
@@ -48,17 +54,34 @@ fun ServersScreen() {
     val updating by Actions.updating.collectAsState()
     val prog by Actions.progress.collectAsState()
     val runKind by Actions.running.collectAsState()
+    val answered by Actions.answered.collectAsState()
+    val busyIds by Actions.testingIds.collectAsState()
+    val deleted by Store.deleted.collectAsState()
 
-    var query by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf(0) }
-    var openId by remember { mutableStateOf<String?>(null) }
+    // search, filters, the open server and the picked rows live in ServerView, not in this screen
+    val query by ServerView.query.collectAsState()
+    val filterRaw by ServerView.filter.collectAsState()
+    val country by ServerView.country.collectAsState()
+    val openId by ServerView.openId.collectAsState()
+    val pickedRaw by ServerView.picked.collectAsState()
+
     var menu by remember { mutableStateOf(false) }
     var sortMenu by remember { mutableStateOf(false) }
     var addSub by remember { mutableStateOf(false) }
     var confirmDead by remember { mutableStateOf(false) }
-    var country by remember { mutableStateOf("") }
+    var confirmReset by remember { mutableStateOf(false) }
+    var confirmPicked by remember { mutableStateOf(false) }
     var countryMenu by remember { mutableStateOf(false) }
 
+    // search and filters wait for the next visit of the tab; the open server and the picked rows don't
+    DisposableEffect(Unit) {
+        onDispose {
+            ServerView.openId.value = null
+            ServerView.picked.value = null
+        }
+    }
+
+    val filter = filterRaw.coerceIn(0, FILTERS.size - 1)
     val sortMode = prefs.sortMode.coerceIn(0, SORT_NAMES.size - 1)
     val shown = remember(servers, query, filter, sortMode, country) {
         val q = query.trim().lowercase()
@@ -98,6 +121,24 @@ fun ServersScreen() {
     }
     val effSel = selId ?: servers.firstOrNull()?.id
     val open = openId?.let { id -> servers.firstOrNull { it.id == id } }
+    // ids of servers that are gone drop out of the picked set by themselves
+    val allIds = remember(servers) { servers.map { it.id }.toSet() }
+    val sel: Set<String>? = pickedRaw?.intersect(allIds)
+    // parts of the list the menu offers to ping on their own: what is shown, favourites, every subscription
+    val parts = remember(servers, shown, subs) {
+        buildList<Pair<String, Set<String>>> {
+            val shownIds = shown.map { it.id }.toSet()
+            if (shown.isNotEmpty() && shown.size < servers.size) add(("Показанные · " + shown.size) to shownIds)
+            val fav = servers.filter { it.favorite }.map { it.id }.toSet()
+            if (fav.isNotEmpty() && fav.size < servers.size && fav != shownIds) add(("Избранные · " + fav.size) to fav)
+            for (sub in subs) {
+                val own = servers.filter { it.subId == sub.id }.map { it.id }.toSet()
+                if (own.isNotEmpty() && own.size < servers.size && own != shownIds) {
+                    add((sub.name.ifEmpty { "Подписка" } + " · " + own.size) to own)
+                }
+            }
+        }
+    }
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(start = PAGE_PAD, end = PAGE_PAD, top = PAGE_TOP)) {
@@ -105,11 +146,16 @@ fun ServersScreen() {
                 IconBtn(Ico.Clipboard, "Вставить из буфера", { Actions.go { Actions.importText(Clip.paste()) } })
                 IconBtn(Ico.Plus, "Добавить подписку", { addSub = true })
                 Spacer(Modifier.width(4.dp))
-                Btn(
-                    if (prefs.pingMode == 0) "Пинг" else "Пинг " + Tester.KINDS[prefs.pingMode.coerceIn(0, 2)],
-                    { Actions.go { Actions.pingAll() } }, primary = true, icon = Ico.Bolt,
-                    enabled = !testing && servers.isNotEmpty(), busy = testing
-                )
+                if (testing) {
+                    // a stopped check keeps everything it has found so far
+                    Btn("Стоп", { Actions.stopTests() }, color = Bad, icon = Ico.Close)
+                } else {
+                    Btn(
+                        if (prefs.pingMode == 0) "Пинг" else "Пинг " + Tester.KINDS[prefs.pingMode.coerceIn(0, 2)],
+                        { Actions.go { Actions.pingAll() } }, primary = true, icon = Ico.Bolt,
+                        enabled = servers.isNotEmpty()
+                    )
+                }
                 Box {
                     IconBtn(Ico.More, "Ещё", { menu = true })
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -126,6 +172,22 @@ fun ServersScreen() {
                             menu = false
                             confirmDead = true
                         }
+                        if (servers.isNotEmpty()) {
+                            MenuItem("Выбрать несколько", Ico.Check) {
+                                menu = false
+                                ServerView.picked.value = emptySet()
+                            }
+                        }
+                        if (!testing && parts.isNotEmpty()) {
+                            Line()
+                            Caps("Пинг части списка", Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp))
+                            parts.forEach { (title, ids) ->
+                                MenuItem(title, Ico.Bolt) {
+                                    menu = false
+                                    Actions.go { Actions.pingAll(ids = ids) }
+                                }
+                            }
+                        }
                         Line()
                         Caps("Способ пинга", Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp))
                         Tester.KIND_NAMES.forEachIndexed { i, n ->
@@ -135,12 +197,10 @@ fun ServersScreen() {
                                 Actions.go { Actions.pingAll(i) }
                             }
                         }
-                        if (prefs.dev) {
-                            Line()
-                            MenuItem("Сбросить результаты", Ico.Close, dev = true) {
-                                menu = false
-                                Store.resetTests()
-                            }
+                        Line()
+                        MenuItem("Сбросить результаты", Ico.Clock) {
+                            menu = false
+                            if (testing) Notice.show("Сначала остановите проверку") else confirmReset = true
                         }
                     }
                 }
@@ -149,14 +209,17 @@ fun ServersScreen() {
             if (testing) {
                 SlimProgress(if (prog.second > 0) prog.first.toFloat() / prog.second else 0f)
                 Text(
-                    "Проверяю " + prog.first + " из " + prog.second + " · " + Tester.KINDS[runKind.coerceIn(0, 2)],
-                    color = p.hint, fontSize = 12.sp, style = TNum,
+                    "Проверяю " + prog.first + " из " + prog.second + " · " + (if (runKind == 0) "рабочих " else "отвечают ") + answered +
+                        " · " + Tester.KINDS[runKind.coerceIn(0, 2)] + " · Esc: стоп",
+                    color = p.hint, fontSize = 12.sp, style = TNum, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 6.dp, bottom = 12.dp)
                 )
             }
             if (updating) {
                 Text("Обновляю подписки…", color = p.hint, fontSize = 12.sp, modifier = Modifier.padding(bottom = 10.dp))
             }
+            val del = deleted
+            if (del != null) UndoBar(del)
 
             if (subs.isNotEmpty()) {
                 val subScroll = rememberScrollState()
@@ -176,7 +239,7 @@ fun ServersScreen() {
                 EmptyServers { addSub = true }
             } else {
                 Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Field(query, { query = it }, "Имя, IP или страна", Modifier.weight(1f), leading = Ico.Search, onCard = false)
+                    Field(query, { ServerView.query.value = it }, "Имя, IP или страна", Modifier.weight(1f), leading = Ico.Search, onCard = false)
                     Spacer(Modifier.width(6.dp))
                     Box {
                         IconBtn(Ico.Sort, "Сортировка: " + SORT_NAMES[sortMode], { sortMenu = true }, size = 36.dp)
@@ -203,19 +266,22 @@ fun ServersScreen() {
                             Caps("По реальному IP, где он уже известен", Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp))
                             CheckItem("Все страны", country.isEmpty()) {
                                 countryMenu = false
-                                country = ""
+                                ServerView.country.value = ""
                             }
                             countries.forEach { (cc, n) ->
                                 CountryItem(cc, n, cc == country) {
                                     countryMenu = false
-                                    country = cc
+                                    ServerView.country.value = cc
                                 }
                             }
                         }
                     }
                     FILTERS.forEachIndexed { i, f ->
-                        RChip(f, filter == i, counts[i], icon = if (i == 4) Ico.StarFilled else null) { filter = i }
+                        RChip(f, filter == i, counts[i], icon = if (i == 4) Ico.StarFilled else null) { ServerView.filter.value = i }
                     }
+                }
+                if (sel != null) {
+                    PickBar(sel, shown, servers, testing) { confirmPicked = true }
                 }
                 if (shown.isEmpty()) {
                     Text("Ничего не найдено", color = p.hint, fontSize = 14.sp, modifier = Modifier.padding(top = 30.dp).fillMaxWidth(), textAlign = TextAlign.Center)
@@ -238,9 +304,15 @@ fun ServersScreen() {
                                     compact = prefs.compact,
                                     dev = prefs.dev,
                                     testingAll = testing,
+                                    testingOne = s.id in busyIds,
+                                    pick = sel?.contains(s.id),
                                     onClick = {
-                                        pickServer(s.id)
-                                        openId = s.id
+                                        if (sel != null) {
+                                            ServerView.picked.value = if (s.id in sel) sel - s.id else sel + s.id
+                                        } else {
+                                            pickServer(s.id)
+                                            ServerView.openId.value = s.id
+                                        }
                                     }
                                 )
                             }
@@ -252,7 +324,7 @@ fun ServersScreen() {
         }
         if (open != null) {
             Box(Modifier.fillMaxSize().background(p.side)) {
-                DetailPanel(open, subs, prefs.dev, st) { openId = null }
+                DetailPanel(open, subs, prefs.dev, st, open.id in busyIds) { ServerView.openId.value = null }
             }
         }
     }
@@ -262,14 +334,40 @@ fun ServersScreen() {
         val n = servers.count { it.isDead }
         ConfirmDialog(
             "Удалить нерабочие?",
-            "Будет удалено серверов: $n. Непроверенные останутся.",
+            "Будет удалено серверов: $n. Непроверенные останутся. Сразу после удаления их можно вернуть.",
             "Удалить",
             onConfirm = {
                 confirmDead = false
-                val r = Actions.removeDead()
-                Notice.show("Удалено: $r")
+                // the undo bar tells how many are gone
+                if (Actions.removeDead() == 0) Notice.show("Нерабочих серверов нет")
             },
             onDismiss = { confirmDead = false }
+        )
+    }
+    if (confirmReset) {
+        ConfirmDialog(
+            "Сбросить результаты?",
+            "Пинг, стабильность и реальный выход всех серверов очистятся. Сами серверы и избранное останутся.",
+            "Сбросить",
+            onConfirm = {
+                confirmReset = false
+                Store.resetTests()
+                Notice.show("Результаты сброшены")
+            },
+            onDismiss = { confirmReset = false }
+        )
+    }
+    if (confirmPicked && sel != null) {
+        ConfirmDialog(
+            "Удалить выбранные?",
+            "Будет удалено серверов: " + sel.size + ". Сразу после удаления их можно вернуть.",
+            "Удалить",
+            onConfirm = {
+                confirmPicked = false
+                Store.remove(sel)
+                ServerView.picked.value = null
+            },
+            onDismiss = { confirmPicked = false }
         )
     }
 }
@@ -282,7 +380,7 @@ private fun MenuItem(text: String, icon: ImageVector, dev: Boolean = false, onCl
     DropdownMenuItem(
         text = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(text, fontSize = 14.sp)
+                Text(text, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 if (dev) {
                     Spacer(Modifier.width(8.dp))
                     DevTag()
@@ -333,6 +431,80 @@ private fun CountryItem(cc: String, count: Int, checked: Boolean, onClick: () ->
     )
 }
 
+/** Shown for a while after a delete: one click puts everything back where it stood. */
+@Composable
+private fun UndoBar(d: Deleted) {
+    val p = pal
+    LaunchedEffect(d) {
+        delay(UNDO_MS)
+        Store.forgetDeleted(d)
+    }
+    val text = when {
+        d.subs.isNotEmpty() -> "Удалена подписка, серверов: " + d.servers.size
+        d.servers.size == 1 -> "Удалён: " + d.servers[0].second.cleanName()
+        else -> "Удалено серверов: " + d.servers.size
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 10.dp).card(p, 14.dp).padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text, color = p.text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(8.dp))
+        Btn("Вернуть", {
+            if (Store.undoDelete()) Notice.show("Удаление отменено")
+        }, icon = Ico.Repeat)
+        IconBtn(Ico.Close, "Скрыть", { Store.forgetDeleted(d) }, size = 30.dp)
+    }
+}
+
+/** Bulk actions for the picked rows. */
+@Composable
+private fun PickBar(sel: Set<String>, shown: List<Server>, servers: List<Server>, testing: Boolean, onDelete: () -> Unit) {
+    val p = pal
+    val any = sel.isNotEmpty()
+    val allShown = shown.isNotEmpty() && shown.all { it.id in sel }
+    val allFav = any && servers.none { it.id in sel && !it.favorite }
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 10.dp).card(p, 14.dp, p.accent.copy(alpha = 0.5f))
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "Выбрано: " + sel.size, color = p.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, style = TNum, modifier = Modifier.weight(1f)
+        )
+        Btn(if (allShown) "Снять" else "Все", {
+            ServerView.picked.value = if (allShown) emptySet() else sel + shown.map { it.id }
+        }, color = p.hint)
+        IconBtn(Ico.Bolt, "Пинг выбранных", { Actions.go { Actions.pingAll(ids = sel) } }, enabled = any && !testing, size = 30.dp)
+        IconBtn(Ico.Copy, "Скопировать ссылки", {
+            Clip.copy(Actions.export(sel))
+            Notice.show("Ссылки скопированы")
+        }, enabled = any, size = 30.dp)
+        IconBtn(
+            if (allFav) Ico.StarFilled else Ico.Star, "Избранное", { Store.setFavorite(sel, !allFav) },
+            tint = if (allFav) Yellow else Color.Unspecified, enabled = any, size = 30.dp
+        )
+        IconBtn(Ico.Trash, "Удалить выбранные", onDelete, tint = Bad, enabled = any, size = 30.dp)
+        IconBtn(Ico.Close, "Готово", { ServerView.picked.value = null }, size = 30.dp)
+    }
+}
+
+/** Check mark of a row while rows are being picked. */
+@Composable
+private fun PickMark(on: Boolean) {
+    val p = pal
+    val shape = RoundedCornerShape(6.dp)
+    Box(
+        Modifier.size(18.dp).clip(shape).background(if (on) p.accent else Color.Transparent)
+            .border(1.5.dp, if (on) p.accent else p.hint.copy(alpha = 0.6f), shape),
+        contentAlignment = Alignment.Center
+    ) {
+        if (on) Icon(Ico.Check, contentDescription = null, tint = p.onAccent, modifier = Modifier.size(12.dp))
+    }
+}
+
+/** [pick]: null in the usual list; while rows are being picked, whether this one is. */
 @Composable
 private fun ServerRow(
     s: Server,
@@ -342,13 +514,15 @@ private fun ServerRow(
     compact: Boolean,
     dev: Boolean,
     testingAll: Boolean,
+    testingOne: Boolean,
+    pick: Boolean?,
     onClick: () -> Unit,
 ) {
     val p = pal
     val src = remember { MutableInteractionSource() }
     val hover by src.collectIsHoveredAsState()
-    var testingOne by remember { mutableStateOf(false) }
     val border = when {
+        pick == true -> p.accent.copy(alpha = 0.8f)
         live -> Good.copy(alpha = 0.6f)
         selected -> p.accent.copy(alpha = 0.6f)
         hover -> p.faint
@@ -359,6 +533,10 @@ private fun ServerRow(
             .padding(start = 10.dp, end = 6.dp, top = if (compact) 6.dp else 10.dp, bottom = if (compact) 6.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (pick != null) {
+            PickMark(pick)
+            Spacer(Modifier.width(10.dp))
+        }
         FlagBox(s.realCountry(), if (compact) 28.dp else 36.dp)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
@@ -400,23 +578,19 @@ private fun ServerRow(
                 }
             }
         }
-        IconBtn(
-            if (s.favorite) Ico.StarFilled else Ico.Star, "Избранное", { Store.toggleFavorite(s.id) },
-            tint = if (s.favorite) Yellow else if (hover) p.hint else Color.Transparent, size = 28.dp
-        )
-        Spacer(Modifier.width(2.dp))
+        if (pick == null) {
+            IconBtn(
+                if (s.favorite) Ico.StarFilled else Ico.Star, "Избранное", { Store.toggleFavorite(s.id) },
+                tint = if (s.favorite) Yellow else if (hover) p.hint else Color.Transparent, size = 28.dp
+            )
+            Spacer(Modifier.width(2.dp))
+        }
         SignalBars(s.delay)
         Box(
             Modifier.width(58.dp).clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = !testingOne && !testingAll) {
-                    testingOne = true
-                    Actions.go {
-                        try {
-                            Actions.testOne(s.id)
-                        } finally {
-                            testingOne = false
-                        }
-                    }
+                .clickable(enabled = pick == null && !testingOne && !testingAll) {
+                    // the spinner follows Actions.testingIds, so it is still there after the row scrolls away and back
+                    Actions.go { Actions.testOne(s.id) }
                 }.hand().padding(4.dp),
             contentAlignment = Alignment.CenterEnd
         ) {
@@ -426,12 +600,14 @@ private fun ServerRow(
                 LatencyText(s.delay, if (compact) 13.sp else 14.sp)
             }
         }
-        Spacer(Modifier.width(2.dp))
-        IconBtn(
-            Ico.Power, if (live) "Отключить" else "Подключить",
-            { if (live || connecting) Engine.disconnect() else connectTo(s.id) },
-            tint = if (live || connecting) Bad else p.text, size = 32.dp
-        )
+        if (pick == null) {
+            Spacer(Modifier.width(2.dp))
+            IconBtn(
+                Ico.Power, if (live) "Отключить" else "Подключить",
+                { if (live || connecting) Engine.disconnect() else connectTo(s.id) },
+                tint = if (live || connecting) Bad else p.text, size = 32.dp
+            )
+        }
     }
 }
 
@@ -467,7 +643,7 @@ private fun SubCard(sub: Subscription, count: Int, updating: Boolean) {
     if (ask) {
         ConfirmDialog(
             "Удалить подписку?",
-            "Вместе с ней удалятся её серверы: $count.",
+            "Вместе с ней удалятся её серверы: $count. Сразу после удаления всё можно вернуть.",
             "Удалить",
             onConfirm = {
                 ask = false
@@ -528,11 +704,32 @@ private fun AddSubDialog(onDismiss: () -> Unit) {
     )
 }
 
+/** A key-value row whose value is copied by a click. */
 @Composable
-private fun DetailPanel(s: Server, subs: List<Subscription>, dev: Boolean, st: Status, onClose: () -> Unit) {
+private fun KVCopy(k: String, v: String) {
+    val p = pal
+    Row(
+        Modifier.fillMaxWidth().press {
+            Clip.copy(v)
+            Notice.show("Скопировано: $v")
+        }.padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(k, color = p.hint, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(0.42f))
+        Text(
+            v, color = p.text, fontSize = 13.sp, fontFamily = FontFamily.Monospace,
+            maxLines = 2, overflow = TextOverflow.Ellipsis, style = TNum, modifier = Modifier.weight(0.58f)
+        )
+        Spacer(Modifier.width(8.dp))
+        Icon(Ico.Copy, contentDescription = "Скопировать", tint = p.hint, modifier = Modifier.size(14.dp))
+    }
+}
+
+/** [testing]: this server is being checked right now, from here or from its row in the list. */
+@Composable
+private fun DetailPanel(s: Server, subs: List<Subscription>, dev: Boolean, st: Status, testing: Boolean, onClose: () -> Unit) {
     val p = pal
     var confirm by remember(s.id) { mutableStateOf(false) }
-    var testing by remember(s.id) { mutableStateOf(false) }
     val live = st.serverId == s.id && st.state != ConnState.STOPPED
     ScrollColumn(
         PaddingValues(start = PAGE_PAD, end = PAGE_PAD, top = PAGE_TOP, bottom = TAB_SPACE),
@@ -556,15 +753,8 @@ private fun DetailPanel(s: Server, subs: List<Subscription>, dev: Boolean, st: S
             Btn(
                 if (testing) "Проверяю…" else "Проверить",
                 {
-                    testing = true
-                    Actions.go {
-                        try {
-                            // one server: the honest check through the core, which also finds the real exit
-                            Actions.testOne(s.id, 0)
-                        } finally {
-                            testing = false
-                        }
-                    }
+                    // one server: the honest check through the core, which also finds the real exit
+                    Actions.go { Actions.testOne(s.id, 0) }
                 },
                 Modifier.weight(1f), icon = Ico.Activity, enabled = !testing, busy = testing
             )
@@ -583,13 +773,13 @@ private fun DetailPanel(s: Server, subs: List<Subscription>, dev: Boolean, st: S
         Section(
             "Реальный выход",
             footer = if (s.exitIp.isEmpty()) "Узнаётся при проверке через ядро: нажмите «Проверить»"
-            else "Этот адрес видят сайты, когда вы подключены к серверу"
+            else "Этот адрес видят сайты, когда вы подключены к серверу. Нажмите на IP, чтобы скопировать"
         ) {
             if (s.exitIp.isEmpty()) {
                 KV("IP", "ещё не проверяли")
             } else {
                 val claimed = s.countryCode()
-                KV("IP", s.exitIp, mono = true)
+                KVCopy("IP", s.exitIp)
                 KV("Страна", if (s.exitCc.isEmpty()) "не определена" else ExitIp.countryName(s.exitCc), if (s.isFake()) Mid else Color.Unspecified)
                 if (claimed.isNotEmpty()) KV("В названии", ExitIp.countryName(claimed))
                 KV("Проверен", Fmt.ago(s.exitAt))
@@ -612,17 +802,17 @@ private fun DetailPanel(s: Server, subs: List<Subscription>, dev: Boolean, st: S
             val header = if (s.headerType.isNotEmpty() && s.headerType != "none") " · " + s.headerType else ""
             KV("Транспорт", s.network.uppercase() + header)
             KV("Защита", s.securityLabel(), if (sec == "tls" || sec == "reality") Good else Mid)
-            KVIf("SNI", s.sni, mono = true)
+            if (s.sni.isNotEmpty()) KVCopy("SNI", s.sni)
             KV("Источник", source)
             if (s.outbound.isNotEmpty()) KV("Конфиг", "Xray JSON, как в подписке")
         }
         if (dev) {
             Section("Подробно", trailing = { DevTag() }) {
-                KV("Адрес", s.address + ":" + s.port, mono = true)
+                KVCopy("Адрес", s.address + ":" + s.port)
                 KVIf("ID / пароль", mask(s.uuid), mono = true)
                 KVIf("Шифрование", s.method, mono = true)
                 KVIf("Flow", s.flow, mono = true)
-                KVIf("Host", s.host, mono = true)
+                if (s.host.isNotEmpty()) KVCopy("Host", s.host)
                 KVIf("Path", s.path, mono = true)
                 KVIf("Service", s.serviceName, mono = true)
                 KVIf("Mode", s.mode, mono = true)
@@ -658,6 +848,12 @@ private fun DetailPanel(s: Server, subs: List<Subscription>, dev: Boolean, st: S
                 }, Modifier.weight(1f), icon = Ico.Copy, color = Purple)
             }
         }
+        // ping, stability and the real exit of this server only
+        val tested = !s.isUntested || s.exitIp.isNotEmpty() || s.successCount + s.failCount > 0
+        Btn("Сбросить результаты", {
+            Store.resetTests(setOf(s.id))
+            Notice.show("Результаты сервера сброшены")
+        }, Modifier.fillMaxWidth(), icon = Ico.Clock, enabled = tested && !testing)
         Btn("Удалить сервер", { confirm = true }, Modifier.fillMaxWidth(), color = Bad, icon = Ico.Trash)
     }
     if (confirm) {

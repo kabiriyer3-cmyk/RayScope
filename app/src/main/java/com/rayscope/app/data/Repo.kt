@@ -10,6 +10,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+/** What the last delete took away, each item with the place it stood at, so it can be put back. */
+class Deleted(
+    val servers: List<Pair<Int, Server>>,
+    val subs: List<Pair<Int, Subscription>>,
+    val selectedId: String?,
+)
+
 object Repo {
     private lateinit var dir: File
     private lateinit var prefs: SharedPreferences
@@ -21,6 +28,9 @@ object Repo {
     val selectedId = MutableStateFlow<String?>(null)
     val themeMode = MutableStateFlow(0)
     val ui = MutableStateFlow(UiPrefs())
+
+    /** The last delete, until it is undone, forgotten or replaced by the next one. Lives in memory only. */
+    val deleted = MutableStateFlow<Deleted?>(null)
 
     fun init(ctx: Context) {
         dir = ctx.filesDir
@@ -94,9 +104,11 @@ object Repo {
     }
 
     fun remove(ids: Set<String>) {
-        servers.update { l -> l.filterNot { it.id in ids } }
+        val gone = servers.value.withIndex().filter { it.value.id in ids }.map { it.index to it.value }
         val sel = selectedId.value
+        servers.update { l -> l.filterNot { it.id in ids } }
         if (sel != null && sel in ids) select(null)
+        if (gone.isNotEmpty()) deleted.value = Deleted(gone, emptyList(), sel)
         save()
     }
 
@@ -105,13 +117,23 @@ object Repo {
         save()
     }
 
-    fun resetTests() {
+    fun setFavorite(ids: Set<String>, on: Boolean) {
+        servers.update { l -> l.map { if (it.id in ids) it.copy(favorite = on) else it } }
+        save()
+    }
+
+    /** Forgets ping, stability and the real exit of [ids], or of every server when [ids] is null. */
+    fun resetTests(ids: Set<String>? = null) {
         servers.update { l ->
             l.map {
-                it.copy(
-                    delay = Server.DELAY_UNTESTED, pingKind = 0, tcpPing = Server.DELAY_UNTESTED, lastError = "",
-                    successCount = 0, failCount = 0, exitIp = "", exitCc = "", exitAt = 0,
-                )
+                if (ids != null && it.id !in ids) {
+                    it
+                } else {
+                    it.copy(
+                        delay = Server.DELAY_UNTESTED, pingKind = 0, tcpPing = Server.DELAY_UNTESTED, lastTested = 0, lastError = "",
+                        successCount = 0, failCount = 0, exitIp = "", exitCc = "", exitAt = 0,
+                    )
+                }
             }
         }
         save()
@@ -123,11 +145,44 @@ object Repo {
     }
 
     fun removeSub(id: String) {
+        val goneSubs = subs.value.withIndex().filter { it.value.id == id }.map { it.index to it.value }
+        val goneServers = servers.value.withIndex().filter { it.value.subId == id }.map { it.index to it.value }
+        val sel = selectedId.value
         subs.update { l -> l.filterNot { it.id == id } }
         servers.update { l -> l.filterNot { it.subId == id } }
-        val sel = selectedId.value
         if (sel != null && servers.value.none { it.id == sel }) select(servers.value.firstOrNull()?.id)
+        if (goneSubs.isNotEmpty() || goneServers.isNotEmpty()) deleted.value = Deleted(goneServers, goneSubs, sel)
         save()
+    }
+
+    /** Puts back what the last delete took away, every item at the place it stood at. false when there is nothing to undo. */
+    fun undoDelete(): Boolean {
+        val d = deleted.value ?: return false
+        deleted.value = null
+        subs.update { l ->
+            val out = l.toMutableList()
+            for ((at, s) in d.subs) {
+                if (out.none { it.id == s.id }) out.add(at.coerceIn(0, out.size), s)
+            }
+            out
+        }
+        servers.update { l ->
+            val have = l.mapTo(HashSet()) { it.id }
+            val out = l.toMutableList()
+            for ((at, s) in d.servers) {
+                if (have.add(s.id)) out.add(at.coerceIn(0, out.size), s)
+            }
+            out
+        }
+        val sel = d.selectedId
+        if (sel != null && servers.value.any { it.id == sel }) select(sel)
+        save()
+        return true
+    }
+
+    /** Drops the undo for [d], or whatever undo there is when [d] is null. */
+    fun forgetDeleted(d: Deleted? = null) {
+        if (d == null || deleted.value === d) deleted.value = null
     }
 
     /** Replace servers of a subscription while keeping ids, favorites and test history. */
