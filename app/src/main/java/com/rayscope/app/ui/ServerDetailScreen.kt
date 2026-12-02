@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,6 +46,29 @@ fun ServerDetailScreen(id: String, onBack: () -> Unit, onConnect: () -> Unit) {
         LaunchedEffect(Unit) { onBack() }
     } else {
         ServerDetail(s, onBack, onConnect)
+    }
+}
+
+/** Like KV, but a tap copies the value. */
+@Composable
+private fun KVCopy(k: String, v: String) {
+    val c = ray
+    val clipboard = LocalClipboardManager.current
+    Row(
+        Modifier.fillMaxWidth().clickable {
+            clipboard.setText(AnnotatedString(v))
+            toast("Скопировано: $v")
+        }.padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(k, color = c.hint, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(0.42f))
+        Text(
+            v, color = c.text, fontSize = 13.sp, fontFamily = FontFamily.Monospace,
+            textAlign = TextAlign.End, maxLines = 2, overflow = TextOverflow.Ellipsis, style = TNum,
+            modifier = Modifier.weight(0.58f)
+        )
+        Spacer(Modifier.width(8.dp))
+        Icon(RayIcons.Copy, contentDescription = "Скопировать", tint = c.hint, modifier = Modifier.size(14.dp))
     }
 }
 
@@ -202,7 +226,18 @@ private fun ServerDetail(s: Server, onBack: () -> Unit, onConnect: () -> Unit) {
                 )
                 PrefRow(
                     RayIcons.Clock, Gray, "Последняя проверка",
-                    value = if (s.lastTested > 0) Fmt.ago(s.lastTested) else "никогда", divider = false
+                    value = if (s.lastTested > 0) Fmt.ago(s.lastTested) else "никогда"
+                )
+                // ping, stability and the real exit of this server only
+                val tested = !s.isUntested || s.exitIp.isNotEmpty() || s.successCount + s.failCount > 0
+                PrefRow(
+                    RayIcons.Close, Gray, "Сбросить результаты",
+                    subtitle = "Пинг, стабильность и реальный выход этого сервера",
+                    enabled = tested && !testing, divider = false,
+                    onClick = {
+                        Repo.resetTests(setOf(s.id))
+                        toast("Результаты сервера сброшены")
+                    }
                 )
             }
 
@@ -225,7 +260,7 @@ private fun ServerDetail(s: Server, onBack: () -> Unit, onConnect: () -> Unit) {
             if (dev) {
                 Group("Параметры", modifier = Modifier.appear(3), trailing = { DevTag() }) {
                     KV("Протокол", s.protocolLabel())
-                    KV("Адрес", s.address, mono = true)
+                    KVCopy("Адрес", s.address)
                     KV("Порт", s.port.toString(), mono = true)
                     KV(if (s.protocol == "vless" || s.protocol == "vmess") "UUID" else "Пароль", maskSecret(s.uuid), mono = true)
                     KVIf("Шифрование", s.method, mono = true)
@@ -263,13 +298,13 @@ private fun ServerDetail(s: Server, onBack: () -> Unit, onConnect: () -> Unit) {
             Group(
                 "Реальный выход", modifier = Modifier.appear(4),
                 footer = if (s.exitIp.isEmpty()) "Узнаётся при проверке через ядро: нажмите «Проверить»"
-                else "Этот адрес видят сайты, когда вы подключены к серверу"
+                else "Этот адрес видят сайты, когда вы подключены к серверу. Нажмите на IP, чтобы скопировать"
             ) {
                 if (s.exitIp.isEmpty()) {
                     KV("IP", "ещё не проверяли")
                 } else {
                     val claimed = s.claimedCountry()
-                    KV("IP", s.exitIp, mono = true)
+                    KVCopy("IP", s.exitIp)
                     KV(
                         "Страна",
                         if (s.exitCc.isEmpty()) "не определена" else (ExitIp.flagOf(s.exitCc) + " " + ExitIp.countryName(s.exitCc)).trim(),
