@@ -1,7 +1,10 @@
 package com.rayscope.app.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -34,6 +37,7 @@ import com.rayscope.app.core.ConnState
 import com.rayscope.app.core.RayVpnService
 import com.rayscope.app.core.VpnState
 import com.rayscope.app.data.Actions
+import com.rayscope.app.data.Deleted
 import com.rayscope.app.data.Repo
 import com.rayscope.app.model.Server
 import com.rayscope.app.model.Subscription
@@ -42,6 +46,7 @@ import com.rayscope.app.util.toast
 import com.rayscope.fluid.LiveIcon
 import com.rayscope.fluid.rememberIconFx
 import com.rayscope.sub.ExitIp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class SFilter(val title: String) {
@@ -51,6 +56,16 @@ enum class SFilter(val title: String) {
 enum class SSort(val title: String) {
     DEFAULT("Как в подписке"), PING("По пингу"), NAME("По имени"), STABILITY("По стабильности")
 }
+
+/** Search and filters of the list. Kept outside the screen: they survive opening a server and coming back. */
+private object ServerListState {
+    var filter by mutableStateOf(SFilter.ALL)
+    var query by mutableStateOf("")
+    var country by mutableStateOf("")
+}
+
+/** How long the row that puts deleted servers back stays in the list. */
+private const val UNDO_MS = 10_000L
 
 private fun filterSort(all: List<Server>, f: SFilter, sort: SSort, q: String, country: String = ""): List<Server> {
     var l = all.filter { s ->
@@ -82,7 +97,7 @@ private fun filterSort(all: List<Server>, f: SFilter, sort: SSort, q: String, co
 @Composable
 private fun MItem(icon: ImageVector, text: String, color: Color = ray.text, onClick: () -> Unit) {
     DropdownMenuItem(
-        text = { Text(text, fontSize = 15.sp, color = color) },
+        text = { Text(text, fontSize = 15.sp, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         leadingIcon = { Icon(icon, contentDescription = null, tint = if (color == Bad) Bad else ray.hint, modifier = Modifier.size(18.dp)) },
         onClick = onClick
     )
@@ -97,18 +112,25 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
     val selectedId by Repo.selectedId.collectAsState()
     val testing by Actions.testing.collectAsState()
     val prog by Actions.progress.collectAsState()
+    val answered by Actions.answered.collectAsState()
+    val busyIds by Actions.testingIds.collectAsState()
+    val deleted by Repo.deleted.collectAsState()
     val vpn by VpnState.status.collectAsState()
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
-    var filter by rememberSaveable { mutableStateOf(SFilter.ALL) }
+    val filter = ServerListState.filter
+    val query = ServerListState.query
+    val country = ServerListState.country
     var sort by rememberSaveable { mutableStateOf(SSort.entries.getOrElse(Repo.settings.sortMode) { SSort.DEFAULT }) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var country by rememberSaveable { mutableStateOf("") }
     var countryOpen by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var sortOpen by remember { mutableStateOf(false) }
     var addSubOpen by remember { mutableStateOf(false) }
     var confirmDead by remember { mutableStateOf(false) }
+    var confirmReset by remember { mutableStateOf(false) }
+    var confirmPicked by remember { mutableStateOf(false) }
+    // null: the usual list; a set, even an empty one: rows are being picked for a bulk action
+    var picked by remember { mutableStateOf<Set<String>?>(null) }
     val connected = vpn.state == ConnState.CONNECTED
     val busy = vpn.state == ConnState.CONNECTING || vpn.state == ConnState.STOPPING
     val list = rememberLazyListState()
@@ -119,6 +141,25 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
         servers.groupingBy { it.realCountry() }.eachCount().filterKeys { it.length == 2 }.toList().sortedByDescending { it.second }
     }
     val counts = remember(servers) { SFilter.entries.associateWith { f -> filterSort(servers, f, SSort.DEFAULT, "").size } }
+    // ids of servers that are gone drop out of the picked set by themselves
+    val allIds = remember(servers) { servers.map { it.id }.toSet() }
+    val sel: Set<String>? = picked?.intersect(allIds)
+    // parts of the list the menu offers to check on their own: what is shown, favourites, every subscription
+    val parts = remember(servers, shown, subs) {
+        buildList<Pair<String, Set<String>>> {
+            val shownIds = shown.map { it.id }.toSet()
+            if (shown.isNotEmpty() && shown.size < servers.size) add(("Показанные · " + shown.size) to shownIds)
+            val fav = servers.filter { it.favorite }.map { it.id }.toSet()
+            if (fav.isNotEmpty() && fav.size < servers.size && fav != shownIds) add(("Избранные · " + fav.size) to fav)
+            for (sub in subs) {
+                val own = servers.filter { it.subId == sub.id }.map { it.id }.toSet()
+                if (own.isNotEmpty() && own.size < servers.size && own != shownIds) {
+                    add((sub.name.ifEmpty { "Подписка" } + " · " + own.size) to own)
+                }
+            }
+        }
+    }
+    val del = deleted
 
     val pasteAction: () -> Unit = {
         val t = clipboard.getText()?.text.orEmpty()
@@ -126,103 +167,147 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
     }
     val top = pageTop()
     val bottom = navBottom() + 150.dp
-    val spin = if (testing) spinAngle(800) else null
+
+    // Back leaves the picking mode before it leaves the tab
+    BackHandler(enabled = sel != null) { picked = null }
 
     Page(
-        title = "Серверы",
-        scrolled = scrolled,
+        title = if (sel == null) "Серверы" else null,
+        scrolled = scrolled || sel != null,
         actions = {
-            ActionIcon(
-                RayIcons.Refresh, "Проверить все", enabled = !testing,
-                iconModifier = Modifier.graphicsLayer { rotationZ = spin?.value ?: 0f }
-            ) { scope.launch { Actions.testAll() } }
-            Box {
-                ActionIcon(RayIcons.Sort, "Сортировка") { sortOpen = true }
-                DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
-                    SSort.entries.forEach { s ->
-                        DropdownMenuItem(
-                            text = { Text(s.title, fontSize = 15.sp) },
-                            trailingIcon = {
-                                if (s == sort) Icon(RayIcons.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = {
-                                sort = s
-                                Repo.settings.sortMode = s.ordinal
-                                sortOpen = false
-                            }
-                        )
+            if (sel != null) {
+                val any = sel.isNotEmpty()
+                val allShown = shown.isNotEmpty() && shown.all { it.id in sel }
+                Text(
+                    "Выбрано: ${sel.size}", color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                    style = TNum, maxLines = 1, modifier = Modifier.padding(end = 6.dp)
+                )
+                ActionIcon(
+                    RayIcons.Check, if (allShown) "Снять выбор" else "Выбрать все показанные",
+                    tint = if (allShown) c.accent else c.text
+                ) {
+                    picked = if (allShown) emptySet() else sel + shown.map { it.id }
+                }
+                ActionIcon(RayIcons.Refresh, "Проверить выбранные", enabled = any && !testing) {
+                    scope.launch { Actions.testAll(sel) }
+                }
+                ActionIcon(RayIcons.Share, "Скопировать ссылки", enabled = any) {
+                    clipboard.setText(AnnotatedString(Actions.export(sel)))
+                    toast("Ссылки скопированы")
+                }
+                ActionIcon(RayIcons.Trash, "Удалить выбранные", tint = Bad, enabled = any) { confirmPicked = true }
+                ActionIcon(RayIcons.Close, "Готово") { picked = null }
+            } else {
+                if (testing) {
+                    // a stopped check keeps everything it has found so far
+                    ActionIcon(RayIcons.Close, "Остановить проверку", tint = Bad) { Actions.stopTests() }
+                } else {
+                    ActionIcon(RayIcons.Refresh, "Проверить все") { scope.launch { Actions.testAll() } }
+                }
+                Box {
+                    ActionIcon(RayIcons.Sort, "Сортировка") { sortOpen = true }
+                    DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
+                        SSort.entries.forEach { s ->
+                            DropdownMenuItem(
+                                text = { Text(s.title, fontSize = 15.sp) },
+                                trailingIcon = {
+                                    if (s == sort) Icon(RayIcons.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    sort = s
+                                    Repo.settings.sortMode = s.ordinal
+                                    sortOpen = false
+                                }
+                            )
+                        }
                     }
                 }
-            }
-            Box {
-                ActionIcon(RayIcons.More, "Меню") { menuOpen = true }
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    MItem(RayIcons.Clipboard, "Импорт из буфера") {
-                        menuOpen = false
-                        pasteAction()
-                    }
-                    MItem(RayIcons.Plus, "Добавить подписку") {
-                        menuOpen = false
-                        addSubOpen = true
-                    }
-                    MItem(RayIcons.Download, "Обновить подписки") {
-                        menuOpen = false
-                        scope.launch { Actions.updateAllSubs(false) }
-                    }
-                    MItem(RayIcons.Bolt, "Лучший сервер") {
-                        menuOpen = false
-                        scope.launch {
-                            val b = Actions.pickBest()
-                            if (b == null) {
-                                toast("Нет рабочих серверов")
-                            } else {
-                                Repo.select(b.id)
-                                toast("Лучший: ${b.cleanName()} (${b.delay} ms)")
-                                if (VpnState.isConnected) RayVpnService.switchServer()
-                            }
+                Box {
+                    ActionIcon(RayIcons.More, "Меню") { menuOpen = true }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        MItem(RayIcons.Clipboard, "Импорт из буфера") {
+                            menuOpen = false
+                            pasteAction()
                         }
-                    }
-                    MItem(RayIcons.Share, "Скопировать все ссылки") {
-                        menuOpen = false
-                        clipboard.setText(AnnotatedString(Actions.exportAll()))
-                        toast("Ссылки скопированы")
-                    }
-                    Text(
-                        "СПОСОБ ПИНГА", color = c.hint, fontSize = 11.sp, fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp)
-                    )
-                    val pm = Repo.settings.pingMode
-                    listOf("HTTP через ядро", "TCP", "ICMP").forEachIndexed { i, n ->
-                        val on = when (i) {
-                            0 -> pm == 0 || pm == 1
-                            1 -> pm == 2
-                            else -> pm == 3
+                        MItem(RayIcons.Plus, "Добавить подписку") {
+                            menuOpen = false
+                            addSubOpen = true
                         }
-                        DropdownMenuItem(
-                            text = { Text(n, fontSize = 15.sp) },
-                            trailingIcon = {
-                                if (on) Icon(RayIcons.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = {
-                                menuOpen = false
-                                Repo.settings.pingMode = when (i) {
-                                    0 -> if (pm == 1) 1 else 0
-                                    1 -> 2
-                                    else -> 3
+                        MItem(RayIcons.Download, "Обновить подписки") {
+                            menuOpen = false
+                            scope.launch { Actions.updateAllSubs(false) }
+                        }
+                        MItem(RayIcons.Bolt, "Лучший сервер") {
+                            menuOpen = false
+                            scope.launch {
+                                val b = Actions.pickBest()
+                                if (b == null) {
+                                    toast("Нет рабочих серверов")
+                                } else {
+                                    Repo.select(b.id)
+                                    toast("Лучший: ${b.cleanName()} (${b.delay} ms)")
+                                    if (VpnState.isConnected) RayVpnService.switchServer()
                                 }
-                                scope.launch { Actions.testAll() }
                             }
+                        }
+                        MItem(RayIcons.Share, "Скопировать все ссылки") {
+                            menuOpen = false
+                            clipboard.setText(AnnotatedString(Actions.exportAll()))
+                            toast("Ссылки скопированы")
+                        }
+                        if (servers.isNotEmpty()) {
+                            MItem(RayIcons.Check, "Выбрать несколько") {
+                                menuOpen = false
+                                picked = emptySet()
+                            }
+                        }
+                        if (!testing && parts.isNotEmpty()) {
+                            Text(
+                                "ПРОВЕРИТЬ ЧАСТЬ СПИСКА", color = c.hint, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp)
+                            )
+                            parts.forEach { (title, ids) ->
+                                MItem(RayIcons.Refresh, title) {
+                                    menuOpen = false
+                                    scope.launch { Actions.testAll(ids) }
+                                }
+                            }
+                        }
+                        Text(
+                            "СПОСОБ ПИНГА", color = c.hint, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp)
                         )
-                    }
-                    if (ui.dev) {
+                        val pm = Repo.settings.pingMode
+                        listOf("HTTP через ядро", "TCP", "ICMP").forEachIndexed { i, n ->
+                            val on = when (i) {
+                                0 -> pm == 0 || pm == 1
+                                1 -> pm == 2
+                                else -> pm == 3
+                            }
+                            DropdownMenuItem(
+                                text = { Text(n, fontSize = 15.sp) },
+                                trailingIcon = {
+                                    if (on) Icon(RayIcons.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    Repo.settings.pingMode = when (i) {
+                                        0 -> if (pm == 1) 1 else 0
+                                        1 -> 2
+                                        else -> 3
+                                    }
+                                    scope.launch { Actions.testAll() }
+                                }
+                            )
+                        }
                         MItem(RayIcons.Clock, "Сбросить результаты") {
                             menuOpen = false
-                            Repo.resetTests()
+                            if (testing) toast("Сначала остановите проверку") else confirmReset = true
                         }
-                    }
-                    MItem(RayIcons.Trash, "Удалить нерабочие", color = Bad) {
-                        menuOpen = false
-                        confirmDead = true
+                        MItem(RayIcons.Trash, "Удалить нерабочие", color = Bad) {
+                            menuOpen = false
+                            confirmDead = true
+                        }
                     }
                 }
             }
@@ -259,7 +344,7 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
             item(key = "search") {
                 InputField(
                     value = query,
-                    onValueChange = { query = it },
+                    onValueChange = { ServerListState.query = it },
                     placeholder = "Имя, IP или страна",
                     onCard = true,
                     leading = RayIcons.Search,
@@ -267,7 +352,7 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                         {
                             Icon(
                                 RayIcons.Close, contentDescription = "Очистить", tint = c.hint,
-                                modifier = Modifier.size(18.dp).clip(CircleShape).clickable { query = "" }
+                                modifier = Modifier.size(18.dp).clip(CircleShape).clickable { ServerListState.query = "" }
                             )
                         }
                     } else null,
@@ -297,7 +382,7 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                                     },
                                     onClick = {
                                         countryOpen = false
-                                        country = ""
+                                        ServerListState.country = ""
                                     }
                                 )
                                 countries.forEach { (cc, n) ->
@@ -314,7 +399,7 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                                         },
                                         onClick = {
                                             countryOpen = false
-                                            country = cc
+                                            ServerListState.country = cc
                                         }
                                     )
                                 }
@@ -322,21 +407,31 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                         }
                     }
                     items(SFilter.entries.toList()) { f ->
-                        Chip(f.title, selected = filter == f, small = true, count = counts[f] ?: 0) { filter = f }
+                        Chip(f.title, selected = filter == f, small = true, count = counts[f] ?: 0) { ServerListState.filter = f }
                     }
                 }
             }
             if (testing) {
                 item(key = "progress") {
-                    Column(Modifier.animateItem().padding(horizontal = 20.dp, vertical = 6.dp)) {
-                        SlimProgress(if (prog.second == 0) 0f else prog.first.toFloat() / prog.second)
-                        Text(
-                            if (ui.dev) "Проверка ${prog.first} из ${prog.second} · ${Actions.modeLabel()}"
-                            else "Проверка ${prog.first} из ${prog.second}",
-                            color = c.hint, fontSize = 12.sp, style = TNum, modifier = Modifier.padding(top = 6.dp)
-                        )
+                    Row(
+                        Modifier.animateItem().padding(start = 20.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            SlimProgress(if (prog.second == 0) 0f else prog.first.toFloat() / prog.second)
+                            Text(
+                                "Проверка ${prog.first} из ${prog.second} · рабочих $answered" + if (ui.dev) " · ${Actions.modeLabel()}" else "",
+                                color = c.hint, fontSize = 12.sp, style = TNum, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        MiniAction(RayIcons.Close, "Стоп", Bad) { Actions.stopTests() }
                     }
                 }
+            }
+            if (del != null) {
+                item(key = "undo") { UndoRow(del, Modifier.animateItem()) }
             }
             if (servers.isEmpty()) {
                 item(key = "empty") { EmptyServers(onPaste = pasteAction, onAddSub = { addSubOpen = true }) }
@@ -368,15 +463,23 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                     item(key = "top-line") { Hairline(0.dp) }
                 }
                 items(shown, key = { it.id }) { s ->
-                    ServerCard(
+                    ServerRow(
                         s = s,
                         selected = s.id == selectedId,
                         active = connected && vpn.serverId == s.id,
+                        testing = s.id in busyIds,
+                        picked = sel?.contains(s.id),
                         modifier = Modifier.animateItem(),
                         onClick = {
-                            Repo.select(s.id)
-                            if (connected && vpn.serverId != s.id) RayVpnService.switchServer()
+                            if (sel != null) {
+                                picked = if (s.id in sel) sel - s.id else sel + s.id
+                            } else {
+                                Repo.select(s.id)
+                                if (connected && vpn.serverId != s.id) RayVpnService.switchServer()
+                            }
                         },
+                        // a long press starts picking with this row
+                        onLongClick = { if (sel == null) picked = setOf(s.id) },
                         onInfo = { onOpen(s.id) },
                         onFav = { Repo.toggleFavorite(s.id) },
                         onTest = { scope.launch { Actions.testOne(s.id, save = true) } }
@@ -402,16 +505,76 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
             containerColor = c.surface,
             shape = c.shape(24.dp),
             title = { Text("Удалить нерабочие?", color = c.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
-            text = { Text("Будет удалено серверов: $n. Серверы из подписок вернутся при следующем обновлении.", color = c.hint) },
+            text = { Text("Будет удалено серверов: $n. Сразу после удаления их можно вернуть; серверы из подписок вернутся и при следующем обновлении.", color = c.hint) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmDead = false
-                    val k = Actions.removeDead()
-                    toast("Удалено: $k")
+                    // the undo row tells how many are gone
+                    if (Actions.removeDead() == 0) toast("Нерабочих серверов нет")
                 }) { Text("Удалить", color = Bad) }
             },
             dismissButton = { TextButton(onClick = { confirmDead = false }) { Text("Отмена", color = c.hint) } }
         )
+    }
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            containerColor = c.surface,
+            shape = c.shape(24.dp),
+            title = { Text("Сбросить результаты?", color = c.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
+            text = { Text("Пинг, стабильность и реальный выход всех серверов очистятся. Сами серверы и избранное останутся.", color = c.hint) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmReset = false
+                    Repo.resetTests()
+                    toast("Результаты сброшены")
+                }) { Text("Сбросить", color = Bad) }
+            },
+            dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Отмена", color = c.hint) } }
+        )
+    }
+    if (confirmPicked && sel != null) {
+        AlertDialog(
+            onDismissRequest = { confirmPicked = false },
+            containerColor = c.surface,
+            shape = c.shape(24.dp),
+            title = { Text("Удалить выбранные?", color = c.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) },
+            text = { Text("Будет удалено серверов: ${sel.size}. Сразу после удаления их можно вернуть.", color = c.hint) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmPicked = false
+                    Repo.remove(sel)
+                    picked = null
+                }) { Text("Удалить", color = Bad) }
+            },
+            dismissButton = { TextButton(onClick = { confirmPicked = false }) { Text("Отмена", color = c.hint) } }
+        )
+    }
+}
+
+/** Shown for a while after a delete: one tap puts everything back where it stood. */
+@Composable
+private fun UndoRow(d: Deleted, modifier: Modifier = Modifier) {
+    val c = ray
+    LaunchedEffect(d) {
+        delay(UNDO_MS)
+        Repo.forgetDeleted(d)
+    }
+    val text = when {
+        d.subs.isNotEmpty() -> "Удалена подписка, серверов: ${d.servers.size}"
+        d.servers.size == 1 -> "Удалён: " + d.servers[0].second.cleanName()
+        else -> "Удалено серверов: ${d.servers.size}"
+    }
+    Row(
+        modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).card(c)
+            .padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text, color = c.text, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(8.dp))
+        MiniAction(RayIcons.Refresh, "Вернуть", c.accent) {
+            if (Repo.undoDelete()) toast("Удаление отменено")
+        }
     }
 }
 
@@ -430,6 +593,31 @@ fun ServerCard(
     onFav: () -> Unit,
     onTest: () -> Unit,
 ) {
+    ServerRow(
+        s = s, selected = selected, active = active, testing = false, picked = null, modifier = modifier,
+        onClick = onClick, onLongClick = null, onInfo = onInfo, onFav = onFav, onTest = onTest
+    )
+}
+
+/**
+ * The row behind [ServerCard], with what the list needs on top. [testing]: this server is being checked right now.
+ * [picked]: null in the usual list; while rows are being picked, whether this one is.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ServerRow(
+    s: Server,
+    selected: Boolean,
+    active: Boolean,
+    testing: Boolean,
+    picked: Boolean?,
+    modifier: Modifier,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)?,
+    onInfo: () -> Unit,
+    onFav: () -> Unit,
+    onTest: () -> Unit,
+) {
     val c = ray
     val ui = look
     val compact = ui.compact
@@ -443,15 +631,19 @@ fun ServerCard(
     Box(
         modifier
             .fillMaxWidth()
-            .background(if (selected || active) c.accent.copy(alpha = if (c.dark) 0.07f else 0.05f) else Color.Transparent)
+            .background(if (selected || active || picked == true) c.accent.copy(alpha = if (c.dark) 0.07f else 0.05f) else Color.Transparent)
             .bottomLine(c.stroke, 16.dp + flag + 12.dp)
-            .clickable(onClick = onClick)
+            .combinedClickable(onLongClick = onLongClick, onClick = onClick)
     ) {
         Box(Modifier.align(Alignment.CenterStart).width(2.dp).height(flag).background(bar))
         Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = vPad, bottom = vPad),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (picked != null) {
+                CheckCircle(picked)
+                Spacer(Modifier.width(12.dp))
+            }
             FlagBox(s.realFlag(), flag)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -490,36 +682,47 @@ fun ServerCard(
                 }
             }
             Row(
-                Modifier.clip(c.shape(12.dp)).bounceClick(onClick = onTest).padding(horizontal = 8.dp, vertical = 6.dp),
+                Modifier.clip(c.shape(12.dp)).bounceClick(enabled = picked == null && !testing, onClick = onTest)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                SignalBars(s.delay)
-                Spacer(Modifier.width(8.dp))
-                LatencyText(s.delay, if (compact) 14.sp else 15.sp)
+                if (testing) {
+                    val angle = spinAngle(800)
+                    Icon(
+                        RayIcons.Refresh, contentDescription = "Проверяю", tint = c.hint,
+                        modifier = Modifier.size(16.dp).graphicsLayer { rotationZ = angle.value }
+                    )
+                } else {
+                    SignalBars(s.delay)
+                    Spacer(Modifier.width(8.dp))
+                    LatencyText(s.delay, if (compact) 14.sp else 15.sp)
+                }
             }
-            val favFx = rememberIconFx()
-            Box(
-                Modifier.size(34.dp).clip(CircleShape).clickable {
-                    onFav()
-                    favFx.fire(null)
-                },
-                contentAlignment = Alignment.Center
-            ) {
-                // the star fills up from the bottom (or drains) and squeezes once
-                LiveIcon(
-                    if (s.favorite) RayIcons.StarFilled else RayIcons.Star,
-                    if (s.favorite) Yellow else c.hint.copy(alpha = 0.45f),
-                    Modifier.size(17.dp),
-                    contentDescription = "Избранное",
-                    play = favFx.plays,
-                    motion = LocalUi.current.motion
-                )
-            }
-            Box(
-                Modifier.size(30.dp).clip(CircleShape).clickable(onClick = onInfo),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(RayIcons.Chevron, contentDescription = "Подробнее", tint = c.hint.copy(alpha = 0.7f), modifier = Modifier.size(16.dp))
+            if (picked == null) {
+                val favFx = rememberIconFx()
+                Box(
+                    Modifier.size(34.dp).clip(CircleShape).clickable {
+                        onFav()
+                        favFx.fire(null)
+                    },
+                    contentAlignment = Alignment.Center
+                ) {
+                    // the star fills up from the bottom (or drains) and squeezes once
+                    LiveIcon(
+                        if (s.favorite) RayIcons.StarFilled else RayIcons.Star,
+                        if (s.favorite) Yellow else c.hint.copy(alpha = 0.45f),
+                        Modifier.size(17.dp),
+                        contentDescription = "Избранное",
+                        play = favFx.plays,
+                        motion = LocalUi.current.motion
+                    )
+                }
+                Box(
+                    Modifier.size(30.dp).clip(CircleShape).clickable(onClick = onInfo),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(RayIcons.Chevron, contentDescription = "Подробнее", tint = c.hint.copy(alpha = 0.7f), modifier = Modifier.size(16.dp))
+                }
             }
         }
     }
