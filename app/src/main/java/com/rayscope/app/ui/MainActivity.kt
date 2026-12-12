@@ -26,11 +26,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.graphics.Color
-import com.rayscope.fluid.PillTabs
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -93,7 +89,14 @@ class MainActivity : ComponentActivity() {
                     val style = if (dark) SystemBarStyle.dark(t) else SystemBarStyle.light(t, t)
                     enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
                 }
-                AppRoot()
+                // the start-up film: a plain launch from the home screen, once per process, with animations on.
+                // Not when the app comes back after the system closed it, and not when a widget or a link opened it.
+                val film = remember {
+                    val play = !bootPlayed && ui.motion && savedInstanceState == null && intent?.action == Intent.ACTION_MAIN
+                    bootPlayed = true
+                    play
+                }
+                BootHost(film) { AppRoot() }
             }
         }
     }
@@ -126,6 +129,10 @@ class MainActivity : ComponentActivity() {
         /** "Connect on launch" fires once per process, not on every rotation. */
         @Volatile
         var autoConnectDone = false
+
+        /** The start-up film had its chance in this process: it does not replay on rotation or a theme change. */
+        @Volatile
+        var bootPlayed = false
 
         val connectRequests = MutableStateFlow(0)
 
@@ -282,10 +289,9 @@ fun AppRoot() {
 
 private data class TabItem(val icon: ImageVector, val label: String)
 
-/** Floating pill tab bar, the same one as on Windows: the active tab stretches into a pill with its label. */
+/** Floating tab bar: four tabs with their labels and one highlight that slides between them. */
 @Composable
 private fun BottomBar(tab: Int, connected: Boolean, onTab: (Int) -> Unit) {
-    val c = ray
     val items = listOf(
         RayIcons.Home to "Главная",
         RayIcons.Servers to "Серверы",
@@ -293,18 +299,6 @@ private fun BottomBar(tab: Int, connected: Boolean, onTab: (Int) -> Unit) {
         RayIcons.Sliders to "Настройки",
     )
     Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp)) {
-        PillTabs(
-            items = items,
-            selected = tab,
-            onSelect = onTab,
-            track = if (c.dark) Color(0xFF1C1D21) else Color.White,
-            pill = c.accent,
-            onPill = c.onAccent,
-            ink = c.hint,
-            modifier = Modifier.border(1.dp, c.stroke, RoundedCornerShape(50)),
-            dotIndex = 0,
-            dot = if (connected && tab != 0) Good else Color.Unspecified,
-            motion = LocalUi.current.motion,
-        )
+        TabBar(items = items, selected = tab, onSelect = onTab, dotIndex = 0, dot = connected && tab != 0)
     }
 }

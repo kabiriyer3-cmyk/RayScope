@@ -3,15 +3,16 @@ package com.rayscope.app.ui
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,6 +44,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -63,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import com.rayscope.app.data.Repo
 import com.rayscope.app.data.UiPrefs
 import com.rayscope.fluid.LiveIcon
+import com.rayscope.fluid.fluidSpan
 import com.rayscope.fluid.rememberIconFx
 import kotlin.math.roundToInt
 
@@ -214,6 +217,12 @@ fun RayBackground(modifier: Modifier = Modifier, content: @Composable BoxScope.(
  */
 fun RayColors.shape(radius: Dp): RoundedCornerShape = RoundedCornerShape((radius * 0.5f).coerceIn(3.dp, 12.dp) * corner)
 
+/**
+ * Capsule for buttons, chips, fields and the plates that slide inside controls. With the "Острые" corner
+ * setting it stays the small-radius rectangle those controls had before.
+ */
+val RayColors.pill: Shape get() = if (corner < 0.9f) shape(16.dp) else CircleShape
+
 fun Modifier.card(c: RayColors, radius: Dp = 20.dp, stroke: Color = c.stroke, width: Dp = 1.dp): Modifier {
     val shape = c.shape(radius)
     return this.clip(shape).background(c.surface).border(width, stroke, shape)
@@ -224,10 +233,10 @@ fun Modifier.bottomLine(color: Color, inset: Dp = 48.dp, show: Boolean = true): 
         drawLine(color, Offset(inset.toPx(), size.height - 0.5f), Offset(size.width, size.height - 0.5f), 1f)
     }
 
-/** Room under the last item so the bottom bar never covers it. */
+/** Room under the last item so the bottom bar never covers it. The bar is 6 dp taller when its tabs have labels. */
 @Composable
 fun TabBottomSpacer() {
-    Spacer(Modifier.navigationBarsPadding().height(84.dp))
+    Spacer(Modifier.navigationBarsPadding().height(if (LocalUi.current.tabLabels) 90.dp else 84.dp))
 }
 
 /** Icon colour in rows and tiles: status colours stay, decorative colours fold into grey. */
@@ -239,14 +248,22 @@ private fun rowTint(tint: Color): Color {
 
 // ------------------------------------------------------------------ motion helpers
 
-/** Press feedback: the element dims while pressed (no scale, no ripple). */
+/** How a pressed control comes back when released: fast at first, then it settles. No overshoot. */
+internal val PressOut = CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)
+
+/** Press feedback: the element sinks a little and dims while pressed (no ripple, no bounce back). */
 @Composable
 fun Modifier.bounceClick(enabled: Boolean = true, onClick: () -> Unit): Modifier {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
-    val a by animateFloatAsState(if (pressed) 0.6f else 1f, tween(if (pressed) 60 else 160), label = "press")
+    val a by animateFloatAsState(if (pressed) 0.82f else 1f, tween(if (pressed) 90 else 160), label = "press")
+    val s by animateFloatAsState(if (pressed) 0.97f else 1f, tween(if (pressed) 90 else 220, easing = PressOut), label = "pressScale")
     return this
-        .graphicsLayer { alpha = a }
+        .graphicsLayer {
+            alpha = a
+            scaleX = s
+            scaleY = s
+        }
         .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
 }
 
@@ -442,9 +459,33 @@ fun PrefRow(
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
+    PrefRowBody(icon, tint, title, subtitle, value, chevron, enabled, divider, onClick, null, trailing)
+}
+
+/** The row itself. [source] lets the caller watch the row being pressed: a switch row passes that on to its thumb. */
+@Composable
+private fun PrefRowBody(
+    icon: ImageVector?,
+    tint: Color,
+    title: String,
+    subtitle: String?,
+    value: String?,
+    chevron: Boolean,
+    enabled: Boolean,
+    divider: Boolean,
+    onClick: (() -> Unit)?,
+    source: MutableInteractionSource?,
+    trailing: (@Composable () -> Unit)?,
+) {
     val c = ray
     var m: Modifier = Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.4f)
-    if (onClick != null) m = m.clickable(enabled = enabled, onClick = onClick)
+    if (onClick != null) {
+        m = if (source == null) {
+            m.clickable(enabled = enabled, onClick = onClick)
+        } else {
+            m.clickable(interactionSource = source, indication = LocalIndication.current, enabled = enabled, onClick = onClick)
+        }
+    }
     Row(
         m.bottomLine(c.stroke, if (icon != null) 48.dp else 16.dp, divider)
             .padding(horizontal = 16.dp, vertical = if (subtitle != null) 11.dp else 13.dp),
@@ -479,23 +520,46 @@ fun PrefRow(
     }
 }
 
-/** Compact switch: neutral track off, accent track on, white thumb. */
+/**
+ * Switch: neutral track off, accent track on. The thumb is a drop: it stretches toward the side it moves to
+ * and swells under a finger.
+ */
 @Composable
 fun Toggle(checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    ToggleBody(checked, enabled, false, onChange)
+}
+
+/**
+ * [held] = the row around the switch is being pressed. The switch is drawn 28 dp tall but still takes
+ * 22 dp of the row, as the old one did, so no row changes its height.
+ */
+@Composable
+private fun ToggleBody(checked: Boolean, enabled: Boolean, held: Boolean, onChange: (Boolean) -> Unit) {
     val c = ray
-    val t by animateFloatAsState(if (checked) 1f else 0f, tween(140), label = "toggle")
+    val motion = LocalUi.current.motion
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val t by animateFloatAsState(if (checked) 1f else 0f, tween(if (motion) 220 else 0), label = "toggle")
     val track = lerp(if (c.dark) Color(0xFF2A2B31) else Color(0xFFD9DADF), c.accent, t)
+    // on a light accent (graphite, some Material You colours) a white thumb would vanish, so there it turns to ink
+    val thumb = if (c.accent.luminance() > 0.6f) lerp(Color.White, InkOn, t) else Color.White
+    // thumb edges in dp, inside the 40 dp the track leaves after its padding
+    val grow = if (enabled && (pressed || held)) 7f else 0f
+    val span = fluidSpan(if (checked) 18f - grow else 0f, if (checked) 40f else 22f + grow, motion)
+    val x = span.start.value.dp
+    val w = (span.end.value - span.start.value).coerceAtLeast(0f).dp
     Box(
-        Modifier.size(width = 38.dp, height = 22.dp).alpha(if (enabled) 1f else 0.5f)
+        Modifier.height(22.dp).requiredHeight(28.dp).width(46.dp).alpha(if (enabled) 1f else 0.5f)
             .clip(CircleShape).background(track)
             .clickable(
                 enabled = enabled,
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = src,
                 indication = null
             ) { onChange(!checked) }
             .padding(3.dp)
     ) {
-        Box(Modifier.offset(x = 16.dp * t).size(16.dp).clip(CircleShape).background(Color.White))
+        Box(Modifier.offset(x = x, y = 1.dp).size(width = w, height = 22.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.2f)))
+        Box(Modifier.offset(x = x).size(width = w, height = 22.dp).clip(CircleShape).background(thumb))
     }
 }
 
@@ -510,10 +574,13 @@ fun PrefSwitch(
     divider: Boolean = true,
     onChange: (Boolean) -> Unit,
 ) {
-    PrefRow(
-        icon = icon, tint = tint, title = title, subtitle = subtitle, enabled = enabled, divider = divider,
+    val src = remember { MutableInteractionSource() }
+    val held by src.collectIsPressedAsState()
+    PrefRowBody(
+        icon, tint, title, subtitle, null, false, enabled, divider,
         onClick = { onChange(!checked) },
-        trailing = { Toggle(checked, enabled) { onChange(it) } }
+        source = src,
+        trailing = { ToggleBody(checked, enabled, held) { onChange(it) } }
     )
 }
 
@@ -616,22 +683,24 @@ fun PrefText(
 
 // ------------------------------------------------------------------ controls
 
-/** Segmented control: the selected option is a raised plate with a hairline. */
+/**
+ * Segmented control: the selected option is a raised plate with a hairline. The plate slides to a new option,
+ * stretching toward it and catching up.
+ */
 @Composable
 fun Segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
     val c = ray
-    val outer = c.shape(16.dp)
-    val inner = c.shape(12.dp)
+    val shape = c.pill
     BoxWithConstraints(
-        modifier.fillMaxWidth().height(34.dp).clip(outer).background(c.raised).padding(2.dp)
+        modifier.fillMaxWidth().height(34.dp).clip(shape).background(c.raised).padding(2.dp)
     ) {
         val w = maxWidth / options.size
-        val x by animateDpAsState(w * selected, tween(if (LocalUi.current.motion) 160 else 0), label = "segment")
+        val span = fluidSpan(selected.toFloat(), selected + 1f, LocalUi.current.motion)
         Box(
-            Modifier.offset(x = x).width(w).fillMaxHeight()
-                .clip(inner)
+            Modifier.offset(x = w * span.start.value).width((w * (span.end.value - span.start.value)).coerceAtLeast(0.dp)).fillMaxHeight()
+                .clip(shape)
                 .background(if (c.dark) Color(0xFF2A2B31) else Color.White)
-                .border(1.dp, c.stroke, inner)
+                .border(1.dp, c.stroke, shape)
         )
         Row(Modifier.fillMaxSize()) {
             options.forEachIndexed { i, t ->
@@ -665,11 +734,11 @@ fun Chip(
     val c = ray
     val bg by animateColorAsState(if (selected) c.accent.copy(alpha = if (c.dark) 0.18f else 0.12f) else Color.Transparent, tween(140), label = "chipBg")
     val line by animateColorAsState(if (selected) c.accent.copy(alpha = 0.55f) else c.stroke, tween(140), label = "chipLine")
-    val shape = c.shape(14.dp)
+    val shape = c.pill
     Row(
         Modifier.bounceClick(enabled = enabled, onClick = onClick).clip(shape).background(bg)
             .border(1.dp, line, shape)
-            .padding(horizontal = if (small) 10.dp else 12.dp, vertical = if (small) 5.dp else 7.dp),
+            .padding(horizontal = if (small) 12.dp else 14.dp, vertical = if (small) 5.dp else 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
@@ -687,14 +756,14 @@ fun Chip(
 @Composable
 fun MiniAction(icon: ImageVector, text: String, color: Color, onClick: () -> Unit) {
     val c = ray
-    val shape = c.shape(14.dp)
+    val shape = c.pill
     val fx = rememberIconFx()
     Row(
         Modifier.bounceClick {
             onClick()
             fx.fire(icon)
         }.clip(shape).border(1.dp, c.stroke, shape)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         LiveIcon(
@@ -725,7 +794,7 @@ fun PillButton(
         color == Bad -> Bad
         else -> c.text
     }
-    val shape = c.shape(16.dp)
+    val shape = c.pill
     val fx = rememberIconFx()
     var m = modifier
         .bounceClick(enabled = enabled) {
@@ -736,7 +805,7 @@ fun PillButton(
         .clip(shape)
     m = if (primary) m.background(fill) else m.background(c.raised).border(1.dp, c.stroke, shape)
     Row(
-        m.padding(horizontal = 16.dp, vertical = 11.dp),
+        m.padding(horizontal = 20.dp, vertical = 11.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -771,10 +840,10 @@ fun InputField(
         if (label != null) {
             CapsLabel(label, Modifier.padding(start = 2.dp, top = 6.dp, bottom = 6.dp))
         }
-        val shape = c.shape(16.dp)
+        val shape = c.pill
         Row(
             Modifier.fillMaxWidth().clip(shape).background(if (onCard) c.raised else c.surface).border(1.dp, c.stroke, shape)
-                .padding(horizontal = 12.dp, vertical = 11.dp),
+                .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (leading != null) {

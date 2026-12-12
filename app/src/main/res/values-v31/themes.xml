@@ -1,0 +1,7 @@
+<resources>
+    <!-- Android 12+: the system splash is an empty screen in the app's colour. The logo is built by the start-up film (Boot.kt). -->
+    <style name="Theme.RayScope" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+    </style>
+</resources>

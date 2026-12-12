@@ -138,7 +138,7 @@ fun ActionIcon(
 @Composable
 fun ActionText(text: String, color: Color = ray.accent, onClick: () -> Unit) {
     val c = ray
-    val shape = c.shape(16.dp)
+    val shape = c.pill
     Box(
         Modifier.height(34.dp).clip(shape).border(1.dp, c.stroke, shape)
             .bounceClick(onClick = onClick).padding(horizontal = 12.dp),
