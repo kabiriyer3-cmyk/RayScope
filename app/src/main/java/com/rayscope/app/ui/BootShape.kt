@@ -5,7 +5,7 @@ package com.rayscope.app.ui
  *
  * Generated from the path, not drawn by hand. Curves are flattened into facets that turn 5 degrees at most.
  * The cuts run square to the line at these points of the outline, counted from its start at the stem's foot:
- * 47 % and 93 % up the stem, 72 % along the top bar, 62 % round the outer side of the bowl's end, 30 % down
+ * 47 % and 93 % up the stem, 72 % along the top bar, 62 % along the curve that closes the bowl, 30 % down
  * the leg. If the logo changes, cut it again: the numbers below fit this exact path.
  */
 internal object BootShape {
