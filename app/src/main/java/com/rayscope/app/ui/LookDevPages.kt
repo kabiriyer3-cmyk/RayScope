@@ -156,7 +156,7 @@ fun LookPrefs() {
             ui.flags
         ) { v -> Repo.setUi { it.copy(flags = v) } }
         PrefSwitch(
-            RayIcons.Play, c.hint, "Анимации", "Плавные переходы между экранами",
+            RayIcons.Play, c.hint, "Анимации", "Заставка при запуске и плавные переходы",
             ui.motion, divider = false
         ) { v -> Repo.setUi { it.copy(motion = v) } }
     }
