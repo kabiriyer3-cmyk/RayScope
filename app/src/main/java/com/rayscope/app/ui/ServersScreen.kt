@@ -1,6 +1,7 @@
 package com.rayscope.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -103,6 +105,20 @@ private fun MItem(icon: ImageVector, text: String, color: Color = ray.text, onCl
     )
 }
 
+/** Dropdown menu in the app's own look: a raised sheet with rounded corners and a hairline round it. */
+@Composable
+private fun Menu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    val c = ray
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(16.dp * c.corner),
+        containerColor = if (c.dark) c.raised else Color.White,
+        border = BorderStroke(1.dp, c.stroke),
+        content = content
+    )
+}
+
 @Composable
 fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
     val c = ray
@@ -166,7 +182,8 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
         scope.launch { Actions.importText(t) }
     }
     val top = pageTop()
-    val bottom = navBottom() + 150.dp
+    // the tab bar is 6 dp taller when its tabs have labels
+    val bottom = navBottom() + if (ui.tabLabels) 156.dp else 150.dp
 
     // Back leaves the picking mode before it leaves the tab
     BackHandler(enabled = sel != null) { picked = null }
@@ -206,7 +223,7 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                 }
                 Box {
                     ActionIcon(RayIcons.Sort, "Сортировка") { sortOpen = true }
-                    DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
+                    Menu(sortOpen, { sortOpen = false }) {
                         SSort.entries.forEach { s ->
                             DropdownMenuItem(
                                 text = { Text(s.title, fontSize = 15.sp) },
@@ -224,7 +241,7 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                 }
                 Box {
                     ActionIcon(RayIcons.More, "Меню") { menuOpen = true }
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    Menu(menuOpen, { menuOpen = false }) {
                         MItem(RayIcons.Clipboard, "Импорт из буфера") {
                             menuOpen = false
                             pasteAction()
@@ -315,8 +332,8 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
         overlay = {
             if (servers.isNotEmpty()) {
                 Box(
-                    Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 74.dp)
-                        .shadow(12.dp, c.shape(16.dp))
+                    Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = if (ui.tabLabels) 80.dp else 74.dp)
+                        .shadow(12.dp, c.pill)
                 ) {
                     PillButton(
                         when (vpn.state) {
@@ -370,7 +387,7 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                                 if (country.isEmpty()) "Страна" else (ExitIp.flagOf(country) + " " + ExitIp.countryName(country)).trim(),
                                 selected = country.isNotEmpty(), small = true
                             ) { countryOpen = true }
-                            DropdownMenu(expanded = countryOpen, onDismissRequest = { countryOpen = false }) {
+                            Menu(countryOpen, { countryOpen = false }) {
                                 Text(
                                     "ПО РЕАЛЬНОМУ IP", color = c.hint, fontSize = 11.sp, fontWeight = FontWeight.Medium,
                                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp)
