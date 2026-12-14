@@ -3,7 +3,6 @@ package com.rayscope.app.ui
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -50,6 +49,7 @@ fun navBottom(): Dp = WindowInsets.navigationBars.asPaddingValues().calculateBot
 /**
  * Screen scaffold. Content scrolls under a flat top bar; once [scrolled], the bar gets a solid
  * background, a hairline and the small title. [overlay] holds floating elements above the content.
+ * [groupActions] paints one capsule behind adjacent icons. Leave a mixed text/action row unframed.
  */
 @Composable
 fun Page(
@@ -58,6 +58,7 @@ fun Page(
     onBack: (() -> Unit)? = null,
     actions: (@Composable RowScope.() -> Unit)? = null,
     overlay: @Composable BoxScope.() -> Unit = {},
+    groupActions: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val c = ray
@@ -82,7 +83,10 @@ fun Page(
                     .padding(horizontal = 8.dp)
             ) {
                 if (onBack != null) {
-                    ActionIcon(RayIcons.Back, "Назад", modifier = Modifier.align(Alignment.CenterStart), onClick = onBack)
+                    ActionIcon(
+                        RayIcons.Back, "Назад", modifier = Modifier.align(Alignment.CenterStart).controlPlate(c),
+                        onClick = onBack
+                    )
                 }
                 if (title != null) {
                     Text(
@@ -95,8 +99,9 @@ fun Page(
                     )
                 }
                 if (actions != null) {
+                    val end = Modifier.align(Alignment.CenterEnd)
                     Row(
-                        Modifier.align(Alignment.CenterEnd),
+                        if (groupActions) end.controlPlate(c) else end,
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         content = actions
@@ -108,7 +113,7 @@ fun Page(
     }
 }
 
-/** Borderless icon button used in top bars. */
+/** The parent bar paints the surface, leaving each icon independently pressable. */
 @Composable
 fun ActionIcon(
     icon: ImageVector,
@@ -140,7 +145,7 @@ fun ActionText(text: String, color: Color = ray.accent, onClick: () -> Unit) {
     val c = ray
     val shape = c.pill
     Box(
-        Modifier.height(34.dp).clip(shape).border(1.dp, c.stroke, shape)
+        Modifier.height(34.dp).clip(shape)
             .bounceClick(onClick = onClick).padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center
     ) {

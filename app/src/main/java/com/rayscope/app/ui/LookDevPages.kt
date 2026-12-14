@@ -219,7 +219,7 @@ private fun LookPreview() {
         }
         Spacer(Modifier.height(12.dp))
         Row(
-            Modifier.fillMaxWidth().clip(c.shape(16.dp)).background(c.raised).padding(10.dp),
+            Modifier.fillMaxWidth().controlPlate(c, shape = c.shape(24.dp)).padding(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             FlagBox(Fmt.flag("NL"), 30.dp)

@@ -24,8 +24,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -100,9 +104,22 @@ private fun filterSort(all: List<Server>, f: SFilter, sort: SSort, q: String, co
 private fun MItem(icon: ImageVector, text: String, color: Color = ray.text, onClick: () -> Unit) {
     DropdownMenuItem(
         text = { Text(text, fontSize = 15.sp, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        leadingIcon = { Icon(icon, contentDescription = null, tint = if (color == Bad) Bad else ray.hint, modifier = Modifier.size(18.dp)) },
+        leadingIcon = { Icon(icon, contentDescription = null, tint = if (color == Bad) Bad else ray.text, modifier = Modifier.size(18.dp)) },
         onClick = onClick
     )
+}
+
+/** Inset just the paint, not the text or the tap target. Use the user's corner setting. */
+private fun menuHighlight(c: RayColors, selected: Boolean): Modifier {
+    if (!selected) return Modifier
+    return Modifier.drawWithCache {
+        val inset = 6.dp.toPx()
+        val width = (size.width - 2f * inset).coerceAtLeast(0f)
+        val outline = c.pill.createOutline(Size(width, size.height), layoutDirection, this)
+        onDrawBehind {
+            translate(left = inset) { drawOutline(outline, c.controlSelection) }
+        }
+    }
 }
 
 /** Dropdown menu in the app's own look: a raised sheet with rounded corners and a hairline round it. */
@@ -112,9 +129,9 @@ private fun Menu(expanded: Boolean, onDismiss: () -> Unit, content: @Composable 
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(16.dp * c.corner),
-        containerColor = if (c.dark) c.raised else Color.White,
-        border = BorderStroke(1.dp, c.stroke),
+        shape = RoundedCornerShape(24.dp * c.corner),
+        containerColor = c.controlFill,
+        border = BorderStroke(1.dp, c.controlEdge),
         content = content
     )
 }
@@ -191,6 +208,7 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
     Page(
         title = if (sel == null) "Серверы" else null,
         scrolled = scrolled || sel != null,
+        groupActions = sel == null,
         actions = {
             if (sel != null) {
                 val any = sel.isNotEmpty()
@@ -226,9 +244,10 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                     Menu(sortOpen, { sortOpen = false }) {
                         SSort.entries.forEach { s ->
                             DropdownMenuItem(
+                                modifier = menuHighlight(c, s == sort),
                                 text = { Text(s.title, fontSize = 15.sp) },
                                 trailingIcon = {
-                                    if (s == sort) Icon(RayIcons.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
+                                    if (s == sort) Icon(RayIcons.Check, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))
                                 },
                                 onClick = {
                                     sort = s
@@ -302,9 +321,10 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                                 else -> pm == 3
                             }
                             DropdownMenuItem(
+                                modifier = menuHighlight(c, on),
                                 text = { Text(n, fontSize = 15.sp) },
                                 trailingIcon = {
-                                    if (on) Icon(RayIcons.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
+                                    if (on) Icon(RayIcons.Check, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))
                                 },
                                 onClick = {
                                     menuOpen = false
@@ -393,9 +413,10 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp)
                                 )
                                 DropdownMenuItem(
+                                    modifier = menuHighlight(c, country.isEmpty()),
                                     text = { Text("Все страны", fontSize = 15.sp) },
                                     trailingIcon = {
-                                        if (country.isEmpty()) Icon(RayIcons.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
+                                        if (country.isEmpty()) Icon(RayIcons.Check, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))
                                     },
                                     onClick = {
                                         countryOpen = false
@@ -404,13 +425,14 @@ fun ServersScreen(onOpen: (String) -> Unit, onToggle: () -> Unit) {
                                 )
                                 countries.forEach { (cc, n) ->
                                     DropdownMenuItem(
+                                        modifier = menuHighlight(c, cc == country),
                                         text = { Text((ExitIp.flagOf(cc) + "  " + ExitIp.countryName(cc)).trim(), fontSize = 15.sp) },
                                         trailingIcon = {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Text("$n", color = c.hint, fontSize = 13.sp, style = TNum)
                                                 if (cc == country) {
                                                     Spacer(Modifier.width(8.dp))
-                                                    Icon(RayIcons.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp))
+                                                    Icon(RayIcons.Check, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))
                                                 }
                                             }
                                         },

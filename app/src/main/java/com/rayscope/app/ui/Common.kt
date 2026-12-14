@@ -223,6 +223,35 @@ fun RayColors.shape(radius: Dp): RoundedCornerShape = RoundedCornerShape((radius
  */
 val RayColors.pill: Shape get() = if (corner < 0.9f) shape(16.dp) else CircleShape
 
+/** Neutral surfaces for controls only. Keep content cards, accents and status colours independent. */
+internal val RayColors.controlFill: Color
+    get() = when {
+        !dark -> Color.White
+        bg == Color.Black -> Color(0xFF141414)
+        else -> Color(0xFF191919)
+    }
+
+internal val RayColors.controlSelection: Color
+    get() = when {
+        !dark -> Color(0xFFE9E9EB)
+        bg == Color.Black -> Color(0xFF262626)
+        else -> Color(0xFF2B2B2B)
+    }
+
+internal val RayColors.controlEdge: Color
+    get() = if (dark) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.09f)
+
+internal val RayColors.controlMuted: Color
+    get() = if (dark) Color(0xFF9E9E9E) else Color(0xFF606168)
+
+/** Paint inside the existing bounds. The caller still owns sizing, hit testing and motion. */
+internal fun Modifier.controlPlate(
+    c: RayColors,
+    shape: Shape = c.pill,
+    fill: Color = c.controlFill,
+    edge: Color = c.controlEdge,
+): Modifier = this.background(fill, shape).border(1.dp, edge, shape)
+
 fun Modifier.card(c: RayColors, radius: Dp = 20.dp, stroke: Color = c.stroke, width: Dp = 1.dp): Modifier {
     val shape = c.shape(radius)
     return this.clip(shape).background(c.surface).border(width, stroke, shape)
@@ -540,7 +569,7 @@ private fun ToggleBody(checked: Boolean, enabled: Boolean, held: Boolean, onChan
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val t by animateFloatAsState(if (checked) 1f else 0f, tween(if (motion) 220 else 0), label = "toggle")
-    val track = lerp(if (c.dark) Color(0xFF2A2B31) else Color(0xFFD9DADF), c.accent, t)
+    val track = lerp(if (c.dark) c.controlSelection else Color(0xFFD9DADF), c.accent, t)
     // on a light accent (graphite, some Material You colours) a white thumb would vanish, so there it turns to ink
     val thumb = if (c.accent.luminance() > 0.6f) lerp(Color.White, InkOn, t) else Color.White
     // thumb edges in dp, inside the 40 dp the track leaves after its padding
@@ -550,7 +579,7 @@ private fun ToggleBody(checked: Boolean, enabled: Boolean, held: Boolean, onChan
     val w = (span.end.value - span.start.value).coerceAtLeast(0f).dp
     Box(
         Modifier.height(22.dp).requiredHeight(28.dp).width(46.dp).alpha(if (enabled) 1f else 0.5f)
-            .clip(CircleShape).background(track)
+            .clip(CircleShape).background(track).border(1.dp, c.controlEdge, CircleShape)
             .clickable(
                 enabled = enabled,
                 interactionSource = src,
@@ -684,23 +713,22 @@ fun PrefText(
 // ------------------------------------------------------------------ controls
 
 /**
- * Segmented control: the selected option is a raised plate with a hairline. The plate slides to a new option,
- * stretching toward it and catching up.
+ * The selected option slides between plain labels. Keep the same track size and inset.
  */
 @Composable
 fun Segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
     val c = ray
     val shape = c.pill
     BoxWithConstraints(
-        modifier.fillMaxWidth().height(34.dp).clip(shape).background(c.raised).padding(2.dp)
+        modifier.fillMaxWidth().height(34.dp).clip(shape).padding(2.dp)
     ) {
         val w = maxWidth / options.size
         val span = fluidSpan(selected.toFloat(), selected + 1f, LocalUi.current.motion)
         Box(
             Modifier.offset(x = w * span.start.value).width((w * (span.end.value - span.start.value)).coerceAtLeast(0.dp)).fillMaxHeight()
                 .clip(shape)
-                .background(if (c.dark) Color(0xFF2A2B31) else Color.White)
-                .border(1.dp, c.stroke, shape)
+                .background(c.controlSelection)
+                .border(1.dp, c.controlEdge, shape)
         )
         Row(Modifier.fillMaxSize()) {
             options.forEachIndexed { i, t ->
@@ -712,7 +740,7 @@ fun Segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit, mod
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        t, color = if (i == selected) c.text else c.hint, fontSize = 13.sp,
+                        t, color = if (i == selected) c.text else c.controlMuted, fontSize = 13.sp,
                         fontWeight = if (i == selected) FontWeight.Medium else FontWeight.Normal,
                         maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
@@ -732,8 +760,9 @@ fun Chip(
     onClick: () -> Unit,
 ) {
     val c = ray
-    val bg by animateColorAsState(if (selected) c.accent.copy(alpha = if (c.dark) 0.18f else 0.12f) else Color.Transparent, tween(140), label = "chipBg")
-    val line by animateColorAsState(if (selected) c.accent.copy(alpha = 0.55f) else c.stroke, tween(140), label = "chipLine")
+    val duration = if (LocalUi.current.motion) 140 else 0
+    val bg by animateColorAsState(if (selected) c.controlSelection else Color.Transparent, tween(duration), label = "chipBg")
+    val line by animateColorAsState(if (selected) c.controlEdge else Color.Transparent, tween(duration), label = "chipLine")
     val shape = c.pill
     Row(
         Modifier.bounceClick(enabled = enabled, onClick = onClick).clip(shape).background(bg)
@@ -742,12 +771,12 @@ fun Chip(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text, color = if (selected) c.text else c.hint, fontSize = 13.sp,
+            text, color = if (selected) c.text else c.controlMuted, fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal, maxLines = 1
         )
         if (count != null) {
             Spacer(Modifier.width(6.dp))
-            Text("$count", color = c.hint, fontSize = 12.sp, style = TNum)
+            Text("$count", color = c.controlMuted, fontSize = 12.sp, style = TNum)
         }
     }
 }
@@ -756,18 +785,17 @@ fun Chip(
 @Composable
 fun MiniAction(icon: ImageVector, text: String, color: Color, onClick: () -> Unit) {
     val c = ray
-    val shape = c.pill
     val fx = rememberIconFx()
     Row(
         Modifier.bounceClick {
             onClick()
             fx.fire(icon)
-        }.clip(shape).border(1.dp, c.stroke, shape)
+        }.clip(c.pill).controlPlate(c)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         LiveIcon(
-            icon, if (color == Bad) Bad else c.hint, Modifier.size(14.dp),
+            icon, if (color == Bad) Bad else c.text, Modifier.size(14.dp),
             play = fx.plays, done = fx.done, doneTint = Good, motion = LocalUi.current.motion
         )
         Spacer(Modifier.width(6.dp))
@@ -775,7 +803,7 @@ fun MiniAction(icon: ImageVector, text: String, color: Color, onClick: () -> Uni
     }
 }
 
-/** Primary: filled accent. Secondary: neutral plate with a hairline, text in [color] if given. */
+/** The primary action keeps the chosen accent. Secondary actions share the toolbar surface. */
 @Composable
 fun PillButton(
     text: String,
@@ -794,16 +822,19 @@ fun PillButton(
         color == Bad -> Bad
         else -> c.text
     }
-    val shape = c.pill
     val fx = rememberIconFx()
-    var m = modifier
+    val m = modifier
         .bounceClick(enabled = enabled) {
             onClick()
             fx.fire(icon)
         }
         .alpha(if (enabled) 1f else 0.45f)
-        .clip(shape)
-    m = if (primary) m.background(fill) else m.background(c.raised).border(1.dp, c.stroke, shape)
+        .clip(c.pill)
+        .controlPlate(
+            c,
+            fill = if (primary) fill else c.controlFill,
+            edge = if (primary) fg.copy(alpha = 0.10f) else c.controlEdge,
+        )
     Row(
         m.padding(horizontal = 20.dp, vertical = 11.dp),
         horizontalArrangement = Arrangement.Center,
@@ -811,7 +842,7 @@ fun PillButton(
     ) {
         if (icon != null) {
             LiveIcon(
-                icon, if (primary || color == Bad) fg else c.hint, iconModifier.size(16.dp),
+                icon, fg, iconModifier.size(16.dp),
                 play = fx.plays, done = fx.done, doneTint = if (primary) fg else Good, motion = LocalUi.current.motion
             )
             Spacer(Modifier.width(8.dp))
@@ -840,9 +871,9 @@ fun InputField(
         if (label != null) {
             CapsLabel(label, Modifier.padding(start = 2.dp, top = 6.dp, bottom = 6.dp))
         }
-        val shape = c.pill
+        val fill = if (onCard && !c.dark) c.raised else c.controlFill
         Row(
-            Modifier.fillMaxWidth().clip(shape).background(if (onCard) c.raised else c.surface).border(1.dp, c.stroke, shape)
+            Modifier.fillMaxWidth().clip(c.pill).controlPlate(c, fill = fill)
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -852,7 +883,7 @@ fun InputField(
             }
             Box(Modifier.weight(1f)) {
                 if (value.isEmpty()) {
-                    Text(placeholder, color = c.hint.copy(alpha = 0.7f), fontSize = size, fontFamily = ff, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(placeholder, color = c.controlMuted, fontSize = size, fontFamily = ff, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 BasicTextField(
                     value = value,
