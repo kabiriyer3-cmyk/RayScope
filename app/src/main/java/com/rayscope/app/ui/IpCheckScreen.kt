@@ -388,7 +388,7 @@ private fun IpCard(title: String, info: IpInfo?, err: String?, index: Int, dev: 
                 }
                 val copyFx = rememberIconFx()
                 Box(
-                    Modifier.size(38.dp).clip(CircleShape).background(c.raised).clickable {
+                    Modifier.size(38.dp).clip(CircleShape).controlPlate(c, shape = CircleShape).clickable {
                         clipboard.setText(AnnotatedString(info.ip))
                         toast("IP скопирован")
                         copyFx.fire(RayIcons.Copy)

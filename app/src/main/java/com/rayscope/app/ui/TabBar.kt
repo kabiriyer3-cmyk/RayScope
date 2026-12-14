@@ -4,7 +4,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +29,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -64,13 +62,13 @@ fun TabBar(
     val span = fluidSpan(selected.toFloat(), selected + 1f, ui.motion)
     BoxWithConstraints(
         modifier.fillMaxWidth().height(if (ui.tabLabels) 58.dp else 52.dp)
-            .clip(shape).background(if (c.dark) Color(0xFF1C1D21) else Color.White).border(1.dp, c.stroke, shape)
+            .clip(shape).controlPlate(c, shape = shape)
             .padding(4.dp)
     ) {
         val w = maxWidth / items.size
         Box(
             Modifier.offset(x = w * span.start.value).width((w * (span.end.value - span.start.value)).coerceAtLeast(0.dp)).fillMaxHeight()
-                .clip(shape).background(c.accent.copy(alpha = if (c.dark) 0.14f else 0.09f))
+                .clip(shape).background(c.controlSelection)
         )
         Row(Modifier.fillMaxSize()) {
             items.forEachIndexed { i, item ->
@@ -97,7 +95,9 @@ private fun TabCell(
     val c = ray
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
-    val ink by animateColorAsState(if (selected) c.accent else c.hint, tween(180), label = "tabInk")
+    val ink by animateColorAsState(
+        if (selected) c.text else c.controlMuted, tween(if (motion) 180 else 0), label = "tabInk"
+    )
     val k by animateFloatAsState(if (pressed) 0.9f else 1f, tween(if (pressed) 90 else 220, easing = PressOut), label = "tabPress")
     // the icon plays its motion when its tab gets picked, by a tap or from another screen
     val picked = playOnRise(selected)
@@ -113,7 +113,7 @@ private fun TabCell(
             }
         ) {
             LiveIcon(
-                icon, if (selected) c.accent else c.hint, Modifier.size(22.dp),
+                icon, ink, Modifier.size(22.dp),
                 contentDescription = if (labels) null else label, play = picked, motion = motion
             )
             if (dot) {

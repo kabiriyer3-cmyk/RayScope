@@ -343,9 +343,9 @@ private fun ConnectionCard(
 @Composable
 private fun ServerRow(server: Server?, onClick: () -> Unit) {
     val c = ray
-    val shape = c.shape(16.dp)
+    val shape = c.shape(24.dp)
     Row(
-        Modifier.fillMaxWidth().clip(shape).background(c.raised).bounceClick(onClick = onClick)
+        Modifier.fillMaxWidth().controlPlate(c, shape = shape).bounceClick(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
